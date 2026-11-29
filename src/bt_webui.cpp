@@ -17,6 +17,7 @@
 #include "config.h"
 #include "ble_hid.h"
 #include "btn_map.h"
+#include "bus_log.h"
 #include "vw_cdc.h"
 
 #include <ESPAsyncWebServer.h>
@@ -64,6 +65,7 @@ static AsyncWebServerRequest* s_otaOwnerReq      = nullptr;
 static volatile bool          s_otaReboot        = false;
 static uint32_t               s_otaRebootStartMs = 0;
 static volatile bool          s_rollbackReq      = false;
+static volatile bool          s_saveRebootReq    = false;
 static volatile bool          s_delBondsReq      = false;
 static volatile bool          s_prefixReq        = false;
 static volatile bool          s_tadvReq          = false;
@@ -199,10 +201,19 @@ static void appendJsonEscaped(String& out, const char* text) {
     }
 }
 
-static String buildStateJson() {
+static String buildStateJson(uint32_t sinceSeq, bool feedEnabled) {
+    busLog_touchLease(feedEnabled);
+
     BleHidStats     stats  = ble_hid_get_stats();
     KeepaliveConfig ka     = btnMap_getKeepalive();
     LastRxInfo      lastRx = btnMap_getLastRx();
+
+    char bleName[25]  = {};
+    char wifiSsid[33] = {};
+    btnMap_getDeviceNames(bleName, sizeof(bleName), wifiSsid, sizeof(wifiSsid));
+
+    uint32_t latestLogSeq = sinceSeq;
+    String   logItemsJson = feedEnabled ? busLog_jsonSince(sinceSeq, latestLogSeq) : String("[]");
 
     char lastCodeHex[8];
     char kaCodeHex[8];
@@ -214,10 +225,14 @@ static String buildStateJson() {
     uint32_t rxAgeMs = lastRx.valid ? (millis() - lastRx.timestampMs) : 0;
 
     String j;
-    j.reserve(1024);
+    j.reserve(1536);
     j += "{\"dev\":\"";
-    j += DEVICE_BLE_NAME;
-    j += "\",\"fw\":\"";
+    appendJsonEscaped(j, bleName);
+    j += "\",\"names\":{\"ble\":\"";
+    appendJsonEscaped(j, bleName);
+    j += "\",\"wifi\":\"";
+    appendJsonEscaped(j, wifiSsid);
+    j += "\"},\"fw\":\"";
     j += FW_VERSION;
     j += "\",\"con\":";
     j += (ble_hid_is_connected() ? "true" : "false");
@@ -244,6 +259,14 @@ static String buildStateJson() {
 
     j += ",\"btns\":";
     j += btnMap_entriesJson();
+
+    j += ",\"logs\":{\"seq\":";
+    j += String((unsigned long)latestLogSeq);
+    j += ",\"active\":";
+    j += (busLog_isActive() ? "true" : "false");
+    j += ",\"items\":";
+    j += logItemsJson;
+    j += "}";
 
     j += ",\"dbg\":{\"conCnt\":";
     j += String((unsigned long)stats.connectCount);
@@ -309,9 +332,14 @@ static String buildDiagDump() {
     snprintf(lastCodeHex, sizeof(lastCodeHex), "0x%04X", stats.lastCode);
     snprintf(kaHex,       sizeof(kaHex),       "0x%04X", ka.hidCode);
 
+    char bleName[25]  = {};
+    char wifiSsid[33] = {};
+    btnMap_getDeviceNames(bleName, sizeof(bleName), wifiSsid, sizeof(wifiSsid));
+
     String s;
     s += "=== VW-CDC DIAGNOSTIC DUMP ===\n";
-    s += "fw: " + String(FW_VERSION) + " | dev: " + String(DEVICE_BLE_NAME) + "\n";
+    s += "fw: " + String(FW_VERSION) + " | bleName: " + String(bleName) +
+         " | wifiSsid: " + String(wifiSsid) + "\n";
     s += "uptimeMs: " + String((unsigned long)millis()) + "\n";
     s += "ble: " + String(ble_hid_is_connected() ? "CONNECTED" : "disconnected") +
          " | adv: " + String(ble_hid_is_advertising() ? "on" : "off") + "\n";
@@ -407,7 +435,53 @@ static void registerStaticRoutes() {
 
 static void registerApiRoutes() {
     s_webServer.on("/api/state", HTTP_GET, [](AsyncWebServerRequest* req) {
-        sendJson(req, 200, buildStateJson());
+        String sinceStr, feedStr;
+        uint32_t sinceSeq = 0;
+        if (getReqParam(req, "since", sinceStr)) {
+            sinceSeq = (uint32_t)strtoul(sinceStr.c_str(), nullptr, 10);
+        }
+        bool feedOn = false;
+        if (getReqParam(req, "feed", feedStr)) {
+            feedOn = (feedStr == "1" || feedStr == "true");
+        }
+        sendJson(req, 200, buildStateJson(sinceSeq, feedOn));
+    });
+
+    s_webServer.on("/api/device/names", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (rejectIfOtaActive(req)) return;
+        String bleStr, wifiStr, rebootStr;
+        if (!getReqParam(req, "ble", bleStr) || !getReqParam(req, "wifi", wifiStr)) {
+            sendText(req, 400, "Missing 'ble' or 'wifi' parameter");
+            return;
+        }
+        if (!btnMap_setDeviceNames(bleStr.c_str(), wifiStr.c_str())) {
+            sendText(req, 400, "Invalid names (BLE 1-24 ASCII chars, Wi-Fi 1-32 ASCII chars)");
+            return;
+        }
+        getReqParam(req, "reboot", rebootStr);
+        bool doReboot = (rebootStr == "1" || rebootStr == "true");
+        if (doReboot) {
+            s_saveRebootReq = true;
+            AsyncWebServerResponse* res = req->beginResponse(
+                200, "text/plain", "Saved device names. Rebooting to apply...");
+            res->addHeader("Cache-Control", "no-store");
+            res->addHeader("Connection", "close");
+            req->send(res);
+        } else {
+            sendText(req, 200, "Saved device names (reboot to apply)");
+        }
+    });
+
+    s_webServer.on("/api/logs/clear", HTTP_POST, [](AsyncWebServerRequest* req) {
+        busLog_clear();
+        sendText(req, 200, "Cleared live bus console");
+    });
+
+    s_webServer.on("/api/logs/feed", HTTP_POST, [](AsyncWebServerRequest* req) {
+        String onStr;
+        bool on = getReqParam(req, "on", onStr) && (onStr == "1" || onStr == "true");
+        busLog_touchLease(on);
+        sendText(req, 200, on ? "Live Bus Feed ON" : "Live Bus Feed OFF");
     });
 
     s_webServer.on("/api/dump", HTTP_GET, [](AsyncWebServerRequest* req) {
@@ -777,6 +851,7 @@ void btWebUI_init() {
     s_otaReboot        = false;
     s_otaRebootStartMs = 0;
     s_rollbackReq      = false;
+    s_saveRebootReq    = false;
 
     registerStaticRoutes();
     registerApiRoutes();
@@ -803,6 +878,17 @@ void btWebUI_loop() {
         } else {
             Serial.println("[OTA] Rollback failed - no valid alternate partition");
         }
+    }
+
+    // 1b. Save device names to NVS and reboot so BLE & SoftAP advertise new names
+    if (s_saveRebootReq && !s_ota.active) {
+        s_saveRebootReq = false;
+        Serial.println("[WEBUI] Saving device names and rebooting...");
+        cdc_pause(true);
+        btnMap_saveIfDirty();
+        cdc_pause(false);
+        delay(300);
+        ESP.restart();
     }
 
     // 2. Delete BLE bonds + restart safely outside AsyncTCP context

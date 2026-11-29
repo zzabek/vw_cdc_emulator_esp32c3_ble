@@ -3,184 +3,370 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>VW CDC BLE Control</title>
+  <meta name="theme-color" content="#05070a">
+  <title>VW CDC EMULATOR</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <div class="container">
-    <header class="topbar">
-      <div class="brand">
-        <h1 id="devTitle">VW CDC Emulator</h1>
-        <span id="fwBadge" class="pill pill-info mono">...</span>
-        <span id="bleBadge" class="pill pill-err">Disconnected</span>
-      </div>
-      <div class="topbar-actions">
-        <a class="btn" href="/update">Firmware Update (OTA)</a>
-      </div>
-    </header>
+  <div class="app-shell">
+    <div id="sideBackdrop" class="side-backdrop" onclick="toggleMobileNav(false)"></div>
 
-    <!-- STATUS & QUICK BLUETOOTH CONTROLS -->
-    <section class="card">
-      <div class="card-header">
-        <h2>Bluetooth &amp; Quick Test</h2>
-        <div class="row-flex">
-          <button type="button" onclick="toggleAdv()">Toggle Advertising</button>
-          <button type="button" class="btn-danger" onclick="deleteBonds()">Delete Bonds &amp; Restart</button>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="stat-box">
-          <div class="stat-label">BLE HID Status</div>
-          <div class="stat-value">
-            <span id="bleText">Disconnected</span>
-            <span class="muted"> | Adv: <span id="advText">-</span></span>
-          </div>
-          <div class="muted spacer-top">
-            Subscribed clients — Media: <strong id="mSubs">0</strong>, Keys (F1-F24): <strong id="kSubs">0</strong>
-          </div>
-        </div>
-
-        <div class="stat-box">
-          <div class="stat-label">Send Manual HID Test</div>
-          <div class="row-flex spacer-top">
-            <select id="testPreset" onchange="syncPresetToInput('testPreset','testHex')"></select>
-            <input id="testHex" class="input-hex" value="0x00CD" placeholder="0x00CD">
-            <button type="button" class="btn-primary" onclick="sendManualTest()">Send HID</button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- PRE-DEFINED DISC 1..6 STICKY / MOMENTARY CONFIGURATION -->
-    <section class="card">
-      <div class="card-header">
+    <aside id="sidebar" class="sidebar">
+      <div class="side-brand">
+        <div class="side-logo">VW</div>
         <div>
-          <h2>Disc Buttons (CD 1 &ndash; CD 6)</h2>
-          <div class="muted">
-            Pre-configured at boot. Choose which discs are <strong>Sticky</strong> (stay active on radio display) vs <strong>Momentary</strong> (flash 250ms then return).
+          <div id="devTitle" class="side-brand-title">VW CDC EMULATOR</div>
+          <span id="fwBadge" class="pill pill-info mono">...</span>
+        </div>
+      </div>
+
+      <div class="side-ota-card">
+        <div class="side-ota-head">
+          <span>OTA Firmware</span>
+          <span class="pill pill-info mono">ESP32-C3</span>
+        </div>
+        <div class="muted">Ready for wireless <span class="mono">.bin</span> update.</div>
+        <button type="button" class="btn-primary btn-sm btn-block" onclick="switchTab('config')">
+          Firmware Update (OTA)
+        </button>
+      </div>
+
+      <div class="nav-section">Configuration</div>
+      <nav class="nav-list">
+        <button type="button" class="nav-btn active" data-nav="overview" onclick="switchTab('overview')">
+          <span>Overview &amp; Logs</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="discs" onclick="switchTab('discs')">
+          <span>Discs CD 1&ndash;6</span>
+          <span id="navDiscCount" class="nav-count">6</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="other" onclick="switchTab('other')">
+          <span>Other Buttons</span>
+          <span id="navOtherCount" class="nav-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="bluetooth" onclick="switchTab('bluetooth')">
+          <span>Bluetooth &amp; Keepalive</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="config" onclick="switchTab('config')">
+          <span>Config JSON &amp; OTA</span>
+        </button>
+      </nav>
+
+      <div class="side-footer">
+        <div class="row-flex">
+          <span id="bleBadge" class="pill pill-err">BLE Disconnected</span>
+        </div>
+        <div id="sideBleMeta" class="muted mono">Adv: - &middot; Subs: 0/0</div>
+        <div class="side-last">
+          <div class="muted">LAST PACKET</div>
+          <div class="mono" id="sideLastRx">--</div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="brand">
+          <button type="button" id="menuBtn" class="menu-btn btn-sm" onclick="toggleMobileNav(true)">Menu</button>
+          <div>
+            <div id="crumbText" class="breadcrumb">VW CDC EMULATOR / Overview &amp; Logs</div>
+            <h1 id="viewTitle" class="page-title">Overview &amp; Logs</h1>
           </div>
         </div>
-        <div class="row-flex">
-          <span id="dirtyBadge" class="pill pill-warn hidden">Unsaved edits</span>
-          <span class="pill pill-sticky">STICKY = stays on disc</span>
-          <span class="pill pill-momentary">MOMENTARY = 250ms flash &amp; return</span>
+        <div class="topbar-actions">
+          <button type="button" class="btn-sm" onclick="exportConfigJson()">Export JSON</button>
+          <button type="button" class="btn-sm" onclick="document.getElementById('jsonFileIn').click()">Import JSON</button>
+          <input id="jsonFileIn" type="file" accept=".json,application/json" class="hidden" onchange="importConfigFile(this)">
+          <button type="button" class="btn-primary btn-sm" onclick="switchTab('config')">Update OTA</button>
         </div>
-      </div>
+      </header>
 
-      <div id="noStickyWarn" class="warn-banner hidden">
-        No Sticky disc selected &mdash; all 6 discs will automatically behave as <strong>STICKY</strong> on save (nothing to return to).
-      </div>
+      <main class="content">
+        <!-- TAB 1: OVERVIEW & LOGS -->
+        <section class="view active" data-view="overview">
+          <div class="grid-3">
+            <div class="stat-box">
+              <div class="stat-label">BLE HID Status</div>
+              <div class="stat-value">
+                <span id="bleDot" class="dot dot-err"></span>
+                <span id="bleText">Disconnected</span>
+              </div>
+              <div class="muted spacer-top">
+                Adv: <span id="advText">-</span> &middot; Media <strong id="mSubs">0</strong> / Keys <strong id="kSubs">0</strong>
+              </div>
+            </div>
 
-      <div id="discGrid" class="disc-grid">
-        <div class="muted">Loading disc buttons...</div>
-      </div>
+            <div class="stat-box">
+              <div class="stat-label">Last CDC Packet</div>
+              <div class="stat-value">
+                <span id="lastRxCode" class="pkt-badge">--</span>
+                <span id="lastRxName" class="mono">none yet</span>
+              </div>
+              <div class="muted spacer-top">
+                <span id="lastRxAge">Waiting for radio</span>
+                <span id="lastRxHint"></span>
+              </div>
+            </div>
 
-      <div class="row-flex spacer-top">
-        <button type="button" class="btn-primary" onclick="saveAllButtons()">Save All Changes</button>
-        <button type="button" onclick="resetDiscDefaults()">Reset Disc Defaults (1&ndash;3 Sticky, 4&ndash;6 Momentary)</button>
-      </div>
-    </section>
-
-    <!-- OTHER RADIO BUTTONS (AUTO-LEARN) -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2>Other Radio Buttons (Auto-Learn)</h2>
-          <div class="muted">
-            Non-disc radio commands (<span class="mono">53 2C &lt;cmd&gt; &lt;~cmd&gt;</span>) are captured automatically when pressed on the radio.
+            <div class="stat-box">
+              <div class="stat-label">Active Configuration</div>
+              <div class="stat-value" id="cfgSummary">3 Sticky &middot; 3 Momentary</div>
+              <div class="muted spacer-top" id="kaSummary">Keepalive: 5000ms (0xF008)</div>
+            </div>
           </div>
-        </div>
-        <div class="row-flex">
-          <span id="dirtyBadgeLearn" class="pill pill-warn hidden">Unsaved edits</span>
-          <span class="pill pill-ok">Auto-Learn Active</span>
-        </div>
-      </div>
 
-      <div class="learn-banner">
-        <div>
-          <span class="muted">Last Radio Packet:</span>
-          <span id="lastRxCode" class="pkt-badge">--</span>
-          <strong id="lastRxName" class="mono">none yet</strong>
-          <span id="lastRxHint" class="pkt-hint"></span>
-          <span id="lastRxAge" class="muted"></span>
-        </div>
-      </div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Device Identity (Wi-Fi &amp; Bluetooth)</h2>
+                <div class="muted">Change the advertised Bluetooth HID device name and configuration Wi-Fi SoftAP SSID. Reboot applies changes.</div>
+              </div>
+            </div>
+            <div class="row-flex">
+              <label class="field-col">
+                <span class="muted">Bluetooth (BLE) Name</span>
+                <input id="devBleName" maxlength="24" placeholder="e.g. VW-CDC">
+              </label>
+              <label class="field-col">
+                <span class="muted">Wi-Fi SoftAP SSID</span>
+                <input id="devWifiSsid" maxlength="32" placeholder="e.g. VW-CDC-Setup">
+              </label>
+              <div style="align-self:flex-end">
+                <button type="button" class="btn-primary" onclick="saveDeviceNames()">Save &amp; Reboot</button>
+              </div>
+            </div>
+          </div>
 
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Packet</th>
-              <th>Button Name</th>
-              <th>BLE HID Action</th>
-              <th>Radio Display Behavior</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="cmdBody">
-            <tr><td colspan="5" class="muted">Loading configuration...</td></tr>
-          </tbody>
-        </table>
-      </div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Live CDC &amp; BLE Bus Console</h2>
+                <div class="muted">Captures radio bus frames and BLE HID outputs <strong>only while this page is open</strong>.</div>
+              </div>
+              <label class="switch-wrap">
+                <span>Live Bus Feed</span>
+                <input id="liveFeedToggle" type="checkbox" class="switch" checked onchange="toggleLiveFeed(this.checked)">
+              </label>
+            </div>
 
-      <div class="row-flex spacer-top">
-        <button type="button" class="btn-primary" onclick="saveAllButtons()">Save All Changes</button>
-        <button type="button" onclick="toggleAddManual()">+ Add Packet Manually</button>
-        <button type="button" class="btn-danger" onclick="clearLearnedButtons()">Clear Learned Buttons</button>
-      </div>
+            <div class="console-toolbar">
+              <div class="filter-group">
+                <button type="button" class="filter-btn active" data-filter="all" onclick="setLogFilter('all')">All</button>
+                <button type="button" class="filter-btn" data-filter="1" onclick="setLogFilter('1')">CDC Bus</button>
+                <button type="button" class="filter-btn" data-filter="2" onclick="setLogFilter('2')">BLE HID</button>
+              </div>
+              <div class="row-flex">
+                <button type="button" id="autoScrollBtn" class="btn-sm" onclick="toggleAutoScroll()">Auto-Scroll: ON</button>
+                <button type="button" class="btn-sm" onclick="clearConsoleLogs()">Clear</button>
+              </div>
+            </div>
 
-      <div id="manualAddBox" class="manual-add-box hidden">
-        <div class="row-flex">
-          <span class="muted">Add / Update Packet:</span>
-          <input id="addCode" class="input-hex" placeholder="0xF8">
-          <input id="addName" class="input-name" maxlength="15" placeholder="Name (e.g. NEXT)">
-          <select id="addHidPreset" onchange="syncPresetToInput('addHidPreset','addHid')"></select>
-          <input id="addHid" class="input-hex" value="0x0000">
-          <button type="button" class="btn-primary btn-sm" onclick="addManualEntry()">Add Row</button>
-        </div>
-      </div>
-    </section>
+            <div id="consoleBox" class="console-box">
+              <div class="muted">Waiting for radio / BLE bus packets...</div>
+            </div>
+          </div>
+        </section>
 
-    <!-- BLE KEEPALIVE -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2>BLE Keepalive</h2>
-          <div class="muted">Periodically sends a neutral HID key while connected so the phone stays awake and keeps the link active.</div>
-        </div>
-        <label class="switch-wrap">
-          <input id="kaEnabled" type="checkbox" class="switch">
-          <span>Enabled</span>
-        </label>
-      </div>
+        <!-- TAB 2: DISCS CD 1-6 -->
+        <section class="view" data-view="discs">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Discs CD 1&ndash;6</h2>
+                <div class="muted">Choose which discs stay active (Sticky) and which flash for 250ms then return (Momentary).</div>
+              </div>
+              <button type="button" class="btn-sm" onclick="resetDiscDefaults()">Reset defaults</button>
+            </div>
 
-      <div class="row-flex">
-        <label class="muted">Interval (ms):
-          <input id="kaInterval" class="input-num" type="number" min="1000" max="60000" step="500" value="5000">
-        </label>
-        <label class="muted">HID Key:
-          <select id="kaPreset" onchange="syncPresetToInput('kaPreset','kaCode')"></select>
-        </label>
-        <input id="kaCode" class="input-hex" value="0xF008">
-        <button type="button" class="btn-primary" onclick="saveKeepalive()">Save Keepalive</button>
-      </div>
-    </section>
+            <div id="noStickyWarn" class="warn-banner hidden">
+              No Sticky disc selected &mdash; all 6 discs will automatically behave as <strong>Sticky</strong> on save.
+            </div>
 
-    <!-- DIAGNOSTICS -->
-    <section class="card">
-      <details>
-        <summary>Diagnostics &amp; BLE Event Log</summary>
-        <pre id="diagCounters" class="diag-pre">Waiting for telemetry...</pre>
-        <div class="muted mono" id="diagEvents">Events: -</div>
-        <div class="row-flex spacer-top">
-          <button type="button" onclick="togglePrefix()">Toggle Report ID Prefix</button>
-          <button type="button" onclick="loadDump()">Load Full Dump</button>
-          <button type="button" onclick="copyDump()">Copy Dump</button>
-        </div>
-        <textarea id="dumpBox" class="dump-box" readonly placeholder="Click 'Load Full Dump' to generate a diagnostic snapshot..."></textarea>
-      </details>
-    </section>
+            <div id="discGrid" class="disc-grid">
+              <div class="muted">Loading disc buttons...</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: OTHER BUTTONS -->
+        <section class="view" data-view="other">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Other Buttons</h2>
+                <div class="muted">Non-disc radio commands are learned automatically when pressed.</div>
+              </div>
+              <div class="row-flex">
+                <button type="button" class="btn-primary btn-sm" onclick="toggleAddManual()">+ Add manually</button>
+                <button type="button" class="btn-danger btn-sm" onclick="clearLearnedButtons()">Clear learned</button>
+              </div>
+            </div>
+
+            <div class="learn-banner">
+              <div>
+                <span class="muted">Last packet:</span>
+                <span id="otherLastCode" class="pkt-badge">--</span>
+                <strong id="otherLastName" class="mono">none yet</strong>
+                <span id="otherLastHint" class="muted"></span>
+              </div>
+              <span id="otherLastAge" class="muted"></span>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Packet</th>
+                    <th>Name</th>
+                    <th>BLE HID Action</th>
+                    <th>Radio Display</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="cmdBody">
+                  <tr><td colspan="5" class="muted">Loading configuration...</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div id="manualAddBox" class="manual-add-box hidden">
+              <div class="row-flex">
+                <input id="addCode" class="input-hex" placeholder="0xF8">
+                <input id="addName" class="input-name" maxlength="15" placeholder="Name">
+                <select id="addHidPreset" onchange="syncPresetToInput('addHidPreset','addHid')"></select>
+                <input id="addHid" class="input-hex" value="0x0000">
+                <button type="button" class="btn-primary btn-sm" onclick="addManualEntry()">Add</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: BLUETOOTH & KEEPALIVE -->
+        <section class="view" data-view="bluetooth">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Bluetooth</h2>
+                  <div class="muted" id="btCardMeta">Disconnected &middot; Adv: -</div>
+                </div>
+              </div>
+
+              <div class="row-flex">
+                <button type="button" onclick="toggleAdv()">Toggle advertising</button>
+                <button type="button" class="btn-danger" onclick="deleteBonds()">Delete bonds</button>
+              </div>
+
+              <div class="spacer-top muted">Manual HID test:</div>
+              <div class="row-flex spacer-top">
+                <select id="testPreset" class="disc-select-hid" onchange="syncPresetToInput('testPreset','testHex')"></select>
+                <input id="testHex" class="input-hex" value="0x00CD" placeholder="0x00CD">
+                <button type="button" class="btn-primary" onclick="sendManualTest()">Send</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Keepalive</h2>
+                  <div class="muted">Periodically sends a neutral HID key while connected.</div>
+                </div>
+              </div>
+
+              <div class="row-flex" style="justify-content:space-between">
+                <label class="switch-wrap">
+                  <input id="kaEnabled" type="checkbox" class="switch">
+                  <span>Enabled</span>
+                </label>
+                <div class="row-flex">
+                  <input id="kaInterval" class="input-num" type="number" min="1000" max="60000" step="500" value="5000">
+                  <span class="muted">ms</span>
+                </div>
+              </div>
+
+              <div class="row-flex spacer-top">
+                <select id="kaPreset" class="disc-select-hid" onchange="syncPresetToInput('kaPreset','kaCode')"></select>
+                <input id="kaCode" class="input-hex" value="0xF008">
+                <button type="button" class="btn-primary" onclick="saveKeepalive()">Save</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: CONFIG JSON & OTA -->
+        <section class="view" data-view="config">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Backup &amp; Restore JSON</h2>
+                  <div class="muted">Export or restore Disc CD 1&ndash;6 modes, learned buttons, Keepalive, and device names.</div>
+                </div>
+                <button type="button" class="btn-primary btn-sm" onclick="exportConfigJson()">Export JSON</button>
+              </div>
+
+              <div id="jsonDrop" class="dropzone" onclick="document.getElementById('jsonFileIn').click()">
+                <strong>Import JSON</strong> &mdash; Drop <span class="mono">.json</span> file or click to browse
+              </div>
+
+              <div class="row-flex spacer-top" style="justify-content:space-between">
+                <span class="muted">Live JSON Configuration Preview / Editor</span>
+                <button type="button" class="btn-sm" onclick="syncJsonPreview()">Sync from State</button>
+              </div>
+              <textarea id="jsonPreview" class="json-editor spacer-top"></textarea>
+              <div class="row-flex spacer-top" style="justify-content:flex-end">
+                <button type="button" class="btn-primary btn-sm" onclick="applyRawJson()">Apply Raw JSON</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>OTA Firmware Update</h2>
+                  <div class="muted" id="otaPartInfo">Checking partition info...</div>
+                </div>
+                <span id="otaVerifyPill" class="pill pill-info mono">...</span>
+              </div>
+
+              <div id="otaDrop" class="dropzone" onclick="document.getElementById('fwFile').click()">
+                <strong>Drop <span class="mono">firmware.bin</span> here or click to select</strong>
+                <div id="otaFileInfo" class="muted spacer-top">ESP32-C3 header (0xE9) &amp; MD5 verified automatically</div>
+              </div>
+              <input id="fwFile" type="file" accept=".bin" class="hidden" onchange="onOtaFilePicked()">
+
+              <div class="progress-track">
+                <div id="progressFill" class="progress-fill"></div>
+              </div>
+              <pre id="otaStatus" class="diag-pre">Ready to flash.</pre>
+
+              <div class="row-flex" style="justify-content:space-between">
+                <button type="button" id="rollbackBtn" class="btn-danger btn-sm" disabled onclick="triggerRollback()">Rollback</button>
+                <button type="button" id="uploadBtn" class="btn-primary" onclick="uploadFirmware()">Flash Firmware</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <details>
+              <summary>Diagnostics &amp; Raw Dump</summary>
+              <pre id="diagCounters" class="diag-pre">Waiting for telemetry...</pre>
+              <div class="muted mono" id="diagEvents">Events: -</div>
+              <div class="row-flex spacer-top">
+                <button type="button" class="btn-sm" onclick="togglePrefix()">Toggle Report ID Prefix</button>
+                <button type="button" class="btn-sm" onclick="loadDump()">Load Full Dump</button>
+                <button type="button" class="btn-sm" onclick="copyDump()">Copy Dump</button>
+              </div>
+              <textarea id="dumpBox" class="dump-box" readonly placeholder="Click 'Load Full Dump' to generate a diagnostic snapshot..."></textarea>
+            </details>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="dirtyBadge" class="savebar hidden">
+    <span>Unsaved button changes</span>
+    <button type="button" class="btn-primary btn-sm" onclick="saveAllButtons()">Save</button>
   </div>
 
   <div id="toast"></div>

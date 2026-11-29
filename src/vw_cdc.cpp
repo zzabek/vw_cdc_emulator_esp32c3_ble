@@ -53,6 +53,7 @@
 // ============================================================================
 
 #include "vw_cdc.h"
+#include "bus_log.h"
 #include <Arduino.h>
 #include <driver/gpio.h>
 #include "freertos/FreeRTOS.h"
@@ -445,19 +446,29 @@ static void dispatchReceivedCommands() {
             continue;
         }
 
-        if (b2 == RX_CMD_HOLD_REPEAT || b2 == RX_CMD_DISC_ACK) {
-            // Bus protocol chatter (hold auto-repeat / disc handshake ACK)
+        if (b2 == RX_CMD_HOLD_REPEAT) {
+            busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (hold repeat)",
+                        b0, b1, b2, b3);
+        } else if (b2 == RX_CMD_DISC_ACK) {
+            busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (disc ACK)",
+                        b0, b1, b2, b3);
         } else if (b2 == RX_CMD_RADIO_HELLO) {
             Serial.println("[CDC] RX 0xE4 (radio hello) - restarting handshake");
+            busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (radio hello)",
+                        b0, b1, b2, b3);
             portENTER_CRITICAL(&s_cdcMux);
             s_sequenceState    = TxSequenceState::ANNOUNCE_PRESENCE;
             s_phaseFrameIndex  = 0;
             s_phaseFrameTarget = PHASE_FRAMES_ANNOUNCE_HELLO;
             s_discAnnounceByte = TX_SLOT_ANNOUNCE_FIRST;
             portEXIT_CRITICAL(&s_cdcMux);
-        } else if (s_commandCallback) {
-            // Invoke application handler in CDC task context (for mapped or learned buttons)
-            s_commandCallback(b2);
+        } else {
+            busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (cmd 0x%02X)",
+                        b0, b1, b2, b3, b2);
+            if (s_commandCallback) {
+                // Invoke application handler in CDC task context (for mapped or learned buttons)
+                s_commandCallback(b2);
+            }
         }
 
         s_rxReadIdx = (uint8_t)((s_rxReadIdx + 4U) % RX_RING_SIZE);

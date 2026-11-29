@@ -17,10 +17,12 @@ static constexpr const char* NVS_LEGACY_NS_1 = "btncfg";
 static constexpr const char* NVS_LEGACY_NS_2 = "btncfg2";
 
 static constexpr uint32_t CFG_MAGIC          = 0x43444334UL; // "CDC4"
-static constexpr uint16_t CFG_VERSION        = 3;
+static constexpr uint16_t CFG_VERSION        = 4;
 
 static constexpr uint32_t KEEPALIVE_MIN_MS   = 1000U;
 static constexpr uint32_t KEEPALIVE_MAX_MS   = 60000U;
+static constexpr size_t   BLE_NAME_BUF_LEN   = 25; // max 24 chars + NUL
+static constexpr size_t   WIFI_SSID_BUF_LEN  = 33; // max 32 chars + NUL
 
 struct PersistedConfig {
     uint32_t        magic;
@@ -28,6 +30,8 @@ struct PersistedConfig {
     uint8_t         reserved;
     uint8_t         entryCount;
     KeepaliveConfig keepalive;
+    char            bleName[BLE_NAME_BUF_LEN];
+    char            wifiSsid[WIFI_SSID_BUF_LEN];
     CmdEntry        entries[CMD_MAP_MAX_ENTRIES];
 };
 
@@ -120,6 +124,38 @@ static bool enforceAtLeastOneStickyDiscLocked() {
     return false;
 }
 
+static bool sanitizeDeviceName(const char* in, char* out, size_t maxBufLen, const char* fallback) {
+    if (!in) {
+        if (fallback) {
+            strncpy(out, fallback, maxBufLen - 1);
+            out[maxBufLen - 1] = '\0';
+        }
+        return false;
+    }
+    String s(in);
+    s.trim();
+    if (s.length() == 0 || s.length() >= maxBufLen) {
+        if (fallback) {
+            strncpy(out, fallback, maxBufLen - 1);
+            out[maxBufLen - 1] = '\0';
+        }
+        return false;
+    }
+    for (unsigned i = 0; i < s.length(); i++) {
+        uint8_t ch = (uint8_t)s[i];
+        if (ch < 0x20 || ch > 0x7E) {
+            if (fallback) {
+                strncpy(out, fallback, maxBufLen - 1);
+                out[maxBufLen - 1] = '\0';
+            }
+            return false;
+        }
+    }
+    strncpy(out, s.c_str(), maxBufLen - 1);
+    out[maxBufLen - 1] = '\0';
+    return true;
+}
+
 static void populateDefaultConfigLocked() {
     memset(&s_cfg, 0, sizeof(s_cfg));
     s_cfg.magic      = CFG_MAGIC;
@@ -130,6 +166,8 @@ static void populateDefaultConfigLocked() {
         KEEPALIVE_DEFAULT_INTERVAL_MS,
         KEEPALIVE_DEFAULT_HID_CODE
     });
+    sanitizeDeviceName(DEVICE_BLE_NAME,  s_cfg.bleName,  sizeof(s_cfg.bleName),  "RCD310");
+    sanitizeDeviceName(DEVICE_WIFI_SSID, s_cfg.wifiSsid, sizeof(s_cfg.wifiSsid), "RCD310");
     memcpy(s_cfg.entries, DEFAULT_DISC_ENTRIES, sizeof(DEFAULT_DISC_ENTRIES));
 }
 
@@ -199,6 +237,8 @@ void btnMap_init() {
     if (loadedFromNvs) {
         s_cfg = loaded;
         s_cfg.keepalive = sanitizeKeepalive(s_cfg.keepalive);
+        sanitizeDeviceName(s_cfg.bleName,  s_cfg.bleName,  sizeof(s_cfg.bleName),  DEVICE_BLE_NAME);
+        sanitizeDeviceName(s_cfg.wifiSsid, s_cfg.wifiSsid, sizeof(s_cfg.wifiSsid), DEVICE_WIFI_SSID);
         for (size_t i = 0; i < s_cfg.entryCount; i++) {
             sanitizeEntry(s_cfg.entries[i]);
         }
@@ -372,8 +412,14 @@ bool btnMap_remove(uint8_t cmdCode) {
 void btnMap_resetDefaults() {
     if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
     KeepaliveConfig preservedKa = s_cfg.keepalive;
+    char preservedBle[BLE_NAME_BUF_LEN];
+    char preservedWifi[WIFI_SSID_BUF_LEN];
+    memcpy(preservedBle,  s_cfg.bleName,  sizeof(preservedBle));
+    memcpy(preservedWifi, s_cfg.wifiSsid, sizeof(preservedWifi));
     populateDefaultConfigLocked();
     s_cfg.keepalive = preservedKa;
+    memcpy(s_cfg.bleName,  preservedBle,  sizeof(s_cfg.bleName));
+    memcpy(s_cfg.wifiSsid, preservedWifi, sizeof(s_cfg.wifiSsid));
     s_dirty = true;
     if (s_mapMutex) xSemaphoreGive(s_mapMutex);
 }
@@ -460,6 +506,33 @@ bool btnMap_setKeepalive(const KeepaliveConfig& cfg) {
 
     if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
     s_cfg.keepalive = cfg;
+    s_dirty = true;
+    if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+    return true;
+}
+
+void btnMap_getDeviceNames(char* outBle, size_t bleLen, char* outWifi, size_t wifiLen) {
+    if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
+    if (outBle && bleLen > 0) {
+        strncpy(outBle, s_cfg.bleName, bleLen - 1);
+        outBle[bleLen - 1] = '\0';
+    }
+    if (outWifi && wifiLen > 0) {
+        strncpy(outWifi, s_cfg.wifiSsid, wifiLen - 1);
+        outWifi[wifiLen - 1] = '\0';
+    }
+    if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+}
+
+bool btnMap_setDeviceNames(const char* bleName, const char* wifiSsid) {
+    char cleanBle[BLE_NAME_BUF_LEN] = {};
+    char cleanWifi[WIFI_SSID_BUF_LEN] = {};
+    if (!sanitizeDeviceName(bleName, cleanBle, sizeof(cleanBle), nullptr)) return false;
+    if (!sanitizeDeviceName(wifiSsid, cleanWifi, sizeof(cleanWifi), nullptr)) return false;
+
+    if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
+    memcpy(s_cfg.bleName,  cleanBle,  sizeof(s_cfg.bleName));
+    memcpy(s_cfg.wifiSsid, cleanWifi, sizeof(s_cfg.wifiSsid));
     s_dirty = true;
     if (s_mapMutex) xSemaphoreGive(s_mapMutex);
     return true;

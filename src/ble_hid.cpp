@@ -9,6 +9,8 @@
 // ============================================================================
 
 #include "ble_hid.h"
+#include "btn_map.h"
+#include "bus_log.h"
 #include "config.h"
 
 #include <NimBLEDevice.h>
@@ -172,6 +174,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         recordBleEvent(BleEventType::CONNECT);
         NimBLEDevice::stopAdvertising();
         BLE_LOG("[BLE] Device connected (#%u)\n", (unsigned)s_connectCount);
+        busLog_push(BusLogCat::BLE_HID, "Connected (#%u)", (unsigned)s_connectCount);
 
         // Give the phone time to complete service discovery and CCCD subscription
         vTaskDelay(pdMS_TO_TICKS(500));
@@ -187,6 +190,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 
         recordBleEvent(BleEventType::DISCONNECT);
         BLE_LOG("[BLE] Device disconnected (#%u)\n", (unsigned)s_disconnectCount);
+        busLog_push(BusLogCat::BLE_HID, "Disconnected (#%u)", (unsigned)s_disconnectCount);
 
         if (!s_bleSuspended) {
             NimBLEDevice::startAdvertising();
@@ -209,6 +213,7 @@ static void sendHidReport(NimBLECharacteristic* reportChar, uint8_t reportId,
         s_rejectedCount++;
         portEXIT_CRITICAL(&s_statsMux);
         BLE_LOG("[BLE] REJECTED %s 0x%04X (not connected)\n", label, logicalCode);
+        busLog_push(BusLogCat::BLE_HID, "Rejected %s 0x%04X (disconnected)", label, logicalCode);
         return;
     }
 
@@ -217,6 +222,7 @@ static void sendHidReport(NimBLECharacteristic* reportChar, uint8_t reportId,
         s_rejectedCount++;
         portEXIT_CRITICAL(&s_statsMux);
         BLE_LOG("[BLE] REJECTED %s 0x%04X (no CCCD subscription)\n", label, logicalCode);
+        busLog_push(BusLogCat::BLE_HID, "Rejected %s 0x%04X (no CCCD sub)", label, logicalCode);
         return;
     }
 
@@ -255,6 +261,7 @@ static void sendHidReport(NimBLECharacteristic* reportChar, uint8_t reportId,
 
     reportChar->setValue(pressBuf, len);
     reportChar->notify();
+    busLog_push(BusLogCat::BLE_HID, "Sent %s 0x%04X", label, logicalCode);
 
     if (BLE_VERBOSE_LOG) {
         char hexBuf[16];
@@ -284,7 +291,9 @@ void ble_hid_init() {
     }
 
     BLE_LOGS("[BLE] NimBLE HID init...");
-    NimBLEDevice::init(DEVICE_BLE_NAME);
+    char bleName[25] = {};
+    btnMap_getDeviceNames(bleName, sizeof(bleName), nullptr, 0);
+    NimBLEDevice::init(bleName[0] ? bleName : DEVICE_BLE_NAME);
 
     s_sendMutex = xSemaphoreCreateMutex();
 

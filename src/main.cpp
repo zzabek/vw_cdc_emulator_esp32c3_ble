@@ -23,6 +23,7 @@
 #include "ble_hid.h"
 #include "bt_webui.h"
 #include "btn_map.h"
+#include "bus_log.h"
 
 // Defer ESP-IDF OTA validation until tasks, BLE/Wi-Fi, and WebUI boot cleanly.
 // If new firmware crashes before confirmation, bootloader auto-rolls back.
@@ -139,7 +140,10 @@ static void webuiTask(void* parameter) {
             WiFi.mode(WIFI_AP);
             WiFi.setTxPower(WIFI_POWER_19_5dBm);
             vTaskDelay(pdMS_TO_TICKS(1000));
-            bool apResult = WiFi.softAP(DEVICE_WIFI_SSID, NULL, 6, 0, 4);
+            char wifiSsid[33] = {};
+            btnMap_getDeviceNames(nullptr, 0, wifiSsid, sizeof(wifiSsid));
+            const char* apSsid = wifiSsid[0] ? wifiSsid : DEVICE_WIFI_SSID;
+            bool apResult = WiFi.softAP(apSsid, NULL, 6, 0, 4);
 
             if (apResult) {
                 vTaskDelay(pdMS_TO_TICKS(200));
@@ -148,7 +152,7 @@ static void webuiTask(void* parameter) {
                 btWebUI_init();
                 g_wifiStarted = true;
                 Serial.printf("[TASK-WEBUI] >>> WebUI RUNNING! Connect to SSID '%s' (http://%s or http://%s.local)\n",
-                              DEVICE_WIFI_SSID,
+                              apSsid,
                               WiFi.softAPIP().toString().c_str(),
                               DEVICE_MDNS_HOST);
             } else {
@@ -230,6 +234,7 @@ static void handleRadioCommand(uint8_t cmdCode) {
     if (newlyLearned) {
         Serial.printf("[LEARN] Captured new packet 0x%02X -> registered as %s\n",
                       cmdCode, entry.name);
+        busLog_push(BusLogCat::SYS, "Auto-learned 0x%02X -> %s", cmdCode, entry.name);
         return;
     }
     if (!matched) {
@@ -237,6 +242,7 @@ static void handleRadioCommand(uint8_t cmdCode) {
                       (unsigned)CMD_MAP_MAX_ENTRIES, cmdCode);
         return;
     }
+    busLog_push(BusLogCat::SYS, "Action %s (HID 0x%04X)", entry.name, entry.hidCode);
 
     // 1) Update local radio display state based on configured action
     switch (entry.radioAction) {

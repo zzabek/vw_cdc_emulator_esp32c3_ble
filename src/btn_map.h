@@ -75,3 +75,7 @@ uint8_t btnMap_getDefaultStickyDisc();
 // Keepalive configuration
 KeepaliveConfig btnMap_getKeepalive();
 bool            btnMap_setKeepalive(const KeepaliveConfig& cfg);
+
+// Configurable BLE & Wi-Fi device identity (persisted in NVS)
+void btnMap_getDeviceNames(char* outBle, size_t bleLen, char* outWifi, size_t wifiLen);
+bool btnMap_setDeviceNames(const char* bleName, const char* wifiSsid);
