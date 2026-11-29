@@ -252,9 +252,18 @@ static void handleRadioCommand(uint8_t cmdCode) {
         selectDisc(g_stickyDisc);
         break;
     case RadioAction::DISC_MOMENTARY:
-        selectDisc(entry.actionParam);
-        g_momentaryActive   = true;
-        g_momentaryReturnAt = millis() + MOMENTARY_FLASH_MS;
+        if (!btnMap_hasAnyStickyDisc()) {
+            g_momentaryActive = false;
+            g_stickyDisc      = entry.actionParam;
+            selectDisc(g_stickyDisc);
+        } else {
+            if (!btnMap_isDiscSticky(g_stickyDisc)) {
+                g_stickyDisc = btnMap_getDefaultStickyDisc();
+            }
+            selectDisc(entry.actionParam);
+            g_momentaryActive   = true;
+            g_momentaryReturnAt = millis() + MOMENTARY_FLASH_MS;
+        }
         break;
     case RadioAction::SCAN_TOGGLE:
         g_scanOn = !g_scanOn;
@@ -290,6 +299,9 @@ void setup() {
 
     btnMap_init();
     btnMap_saveIfDirty(); // Persist seeded defaults before CDC ISR attaches
+
+    g_stickyDisc    = btnMap_getDefaultStickyDisc();
+    g_displayedDisc = g_stickyDisc;
 
     g_cmdQueue = xQueueCreate(10, sizeof(uint8_t));
 

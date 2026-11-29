@@ -3,11 +3,13 @@
 #include <Arduino.h>
 
 // ============================================================================
-//  btn_map.h — Dynamic Radio Command Mapping, Learn Mode & Keepalive Config
+//  btn_map.h — Dynamic Radio Command Mapping, Disc Modes & Keepalive Config
 //
 //  Maps raw VW CDC protocol command bytes (<cmd> from `53 2C <cmd> <~cmd>`)
 //  to BLE HID actions and head-unit display behaviors (sticky vs momentary
 //  disc selection, track stepping, scan/random toggles).
+//  Starts with CD 1..6 pre-defined (1..3 Sticky, 4..6 Momentary) while all
+//  other radio buttons auto-learn on first press.
 //  Persisted as a versioned binary blob in NVS namespace "cdccfg".
 // ============================================================================
 
@@ -53,16 +55,22 @@ void btnMap_init();
 bool btnMap_isDirty();
 bool btnMap_saveIfDirty(); // Caller MUST wrap with cdc_pause(true/false)
 
-// RX command lookup & Learn Mode auto-registration
+// RX command lookup & auto-learning
 bool btnMap_handleRxCommand(uint8_t cmdCode, CmdEntry& outEntry, bool& outNewlyLearned);
 LastRxInfo btnMap_getLastRx();
 
 // Mapping table management
-bool btnMap_replaceAll(const CmdEntry* entries, size_t count);
-bool btnMap_upsert(const CmdEntry& entry);
-bool btnMap_remove(uint8_t cmdCode);
-void btnMap_clearAll();
+bool   btnMap_replaceAll(const CmdEntry* entries, size_t count, bool* outAutoAllSticky = nullptr);
+bool   btnMap_upsert(const CmdEntry& entry);
+bool   btnMap_remove(uint8_t cmdCode);
+void   btnMap_resetDefaults(); // Restore default CD 1..6 mapping (1-3 Sticky, 4-6 Momentary)
+void   btnMap_clearLearned();  // Clear extra learned commands while keeping CD 1..6
 String btnMap_entriesJson();
+
+// Sticky disc invariant helpers
+bool    btnMap_hasAnyStickyDisc();
+bool    btnMap_isDiscSticky(uint8_t disc);
+uint8_t btnMap_getDefaultStickyDisc();
 
 // Keepalive configuration
 KeepaliveConfig btnMap_getKeepalive();

@@ -445,8 +445,14 @@ static void registerApiRoutes() {
             sendText(req, 400, "Invalid button table entry (check hex codes)");
             return;
         }
-        btnMap_replaceAll(entries, count);
-        sendText(req, 200, "Saved " + String((unsigned)count) + " button mappings");
+        bool autoAllSticky = false;
+        btnMap_replaceAll(entries, count, &autoAllSticky);
+        if (autoAllSticky) {
+            sendText(req, 200, "Saved " + String((unsigned)count) +
+                     " mappings (no sticky disc selected -> all discs set to Sticky)");
+        } else {
+            sendText(req, 200, "Saved " + String((unsigned)count) + " button mappings");
+        }
     });
 
     s_webServer.on("/api/btn/delete", HTTP_POST, [](AsyncWebServerRequest* req) {
@@ -466,8 +472,15 @@ static void registerApiRoutes() {
 
     s_webServer.on("/api/btn/reset", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (rejectIfOtaActive(req)) return;
-        btnMap_clearAll();
-        sendText(req, 200, "Cleared all mappings");
+        String mode;
+        getReqParam(req, "mode", mode);
+        if (mode == "learned") {
+            btnMap_clearLearned();
+            sendText(req, 200, "Cleared extra learned buttons (kept CD 1-6)");
+        } else {
+            btnMap_resetDefaults();
+            sendText(req, 200, "Restored default CD 1-6 config (1-3 Sticky, 4-6 Momentary)");
+        }
     });
 
     s_webServer.on("/api/keepalive", HTTP_POST, [](AsyncWebServerRequest* req) {

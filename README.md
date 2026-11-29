@@ -21,13 +21,13 @@ Because it acts as a standard Bluetooth HID peripheral (not an A2DP sink), it pa
 - **BLE HID Combo Device (`ble_hid`, NimBLE)**:
   - Report ID `1`: HID Consumer Control (`0x0001..0x03FF` — Play/Pause, Next, Prev, Stop, Volume, Mute).
   - Report ID `2`: HID Keyboard `F1`–`F24` (`0xF001..0xF018`) for neutral mapping in apps like Android *Key Mapper*.
-- **Always-On Auto-Learn Mode (`btn_map`)**:
-  - Starts with an **empty** button mapping table (no pre-seeded button assumptions).
-  - Every newly observed `53 2C <cmd> <~cmd>` packet received from your VW radio is automatically captured into the table and persisted to NVS flash.
-  - The Web UI displays helpful VW button hints (e.g. *Likely: DISC 1 (RCD300)*, *Likely: NEXT TRACK*) for recognized command bytes so configuring captured buttons is effortless.
-- **Sticky vs. Momentary Disc Display Behavior**:
-  - **Sticky Disc**: pressing the button switches the radio display to `CD 1`–`CD 6` and stays there.
-  - **Momentary Disc**: flashes `CD 1`–`CD 6` on the radio display for `250 ms` and automatically returns to the active sticky disc (non-blocking), ideal for virtual macro/shortcut buttons.
+- **Pre-Defined Disc 1–6 Buttons & Always-On Auto-Learn (`btn_map`)**:
+  - `CD 1`–`CD 6` are pre-defined from initial boot (`CD 1–3` **Sticky**, `CD 4–6` **Momentary**, mapped to `F1`–`F6`) and configured via a dedicated **Disc Buttons** grid in the Web UI.
+  - All other radio buttons (e.g. `NEXT`, `PREV`, `SCAN`, `MIX`) start unmapped and are **automatically captured** into NVS flash whenever pressed on the radio, with helpful Web UI hints (e.g. *Likely: NEXT TRACK*, *Likely: SCAN*).
+- **Sticky vs. Momentary Disc Display Behavior (with Automatic Safety Fallback)**:
+  - **Sticky Disc**: pressing the button switches the radio display to that disc and stays there.
+  - **Momentary Disc**: flashes the disc on the radio display for `250 ms` and automatically returns to the active sticky disc (non-blocking), ideal for virtual macro/shortcut buttons.
+  - If **none** of the 6 discs is set to Sticky, all 6 discs automatically become **Sticky** because there is no sticky disc to return to.
 - **Configurable BLE Keepalive**:
   - Periodically sends a configurable neutral HID key (default `0xF008` / `F8` every `5000 ms`) while connected to prevent host sleep/disconnect. Enable, disable, adjust interval, or change the key directly from the Web UI.
 - **Modern Embedded Web UI & OTA**:
@@ -155,15 +155,17 @@ pio device monitor -b 115200
 
 1. Turn on the radio (or power ESP32-C3) without a BLE connection for `10 s` until the Wi-Fi AP (`DEVICE_WIFI_SSID`) starts.
 2. Open **`http://192.168.4.1`** in your browser.
-3. **Auto-Learn Mode (always active)**:
-   - On first boot, the button table starts empty.
-   - Press any physical button on your VW radio. Whenever an unknown `53 2C <cmd> <~cmd>` packet arrives, it immediately appears in **Last Radio Packet**, is automatically appended to the table as `CMD_0xXX`, and is saved to NVS flash.
-   - For common VW command bytes, the Web UI shows a subtle hint below the packet hex (e.g. `Likely: DISC 1 (RCD300)`) to help identify each button.
-   - Give each captured row a friendly name, assign a **BLE HID Action** (Media control, `F1`–`F24`, or custom hex), and choose a **Radio Display Behavior** (`Sticky Disc`, `Momentary Disc`, `Track +1/-1`, `Scan`, `Mix`, or `None`).
+3. **Disc Buttons (`CD 1`–`CD 6`)**:
+   - All 6 disc buttons are pre-configured at boot (`CD 1–3` Sticky, `CD 4–6` Momentary, mapped to `F1`–`F6`).
+   - Use the **Sticky** switch on each disc tile to pick which discs stay active and which only flash briefly before returning. If you turn off Sticky on all 6 discs, they all automatically switch to Sticky on save (since there is no sticky disc to return to).
+4. **Other Radio Buttons (Auto-Learn, always active)**:
+   - Non-disc buttons start unmapped. Press any button on your VW radio (`NEXT`, `PREV`, `SCAN`, `MIX`, etc.) — every unknown `53 2C <cmd> <~cmd>` packet immediately appears in **Last Radio Packet**, is automatically appended to the table as `CMD_0xXX`, and is saved to NVS flash.
+   - For common VW command bytes, the Web UI shows a subtle hint below the packet hex (e.g. `Likely: NEXT TRACK`) to help identify each button.
+   - Give each captured row a friendly name, assign a **BLE HID Action** (Media control, `F1`–`F24`, or custom hex), and choose a **Radio Display Behavior** (`Track +1/-1`, `Scan`, `Mix`, or `None`).
    - Click **Save All Changes** to commit your edits to NVS flash.
-4. **BLE Keepalive**:
+5. **BLE Keepalive**:
    - Adjust the keepalive toggle, interval (`1000–60000 ms`), and HID key code in the **BLE Keepalive** card and click **Save Keepalive**.
-5. **Re-pairing After Descriptor Changes**:
+6. **Re-pairing After Descriptor Changes**:
    - Use **Delete Bonds & Restart** in the portal, then forget the device (`DEVICE_BLE_NAME`) in your phone's Bluetooth settings before pairing again.
 
 ---

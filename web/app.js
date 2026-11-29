@@ -1,7 +1,7 @@
 'use strict';
 
 // ============================================================================
-//  app.js — VW CDC BLE Web UI Logic (Single-Flight Queue + Live Learn Mode)
+//  app.js — VW CDC BLE Web UI Logic (CD 1-6 Grid + Auto-Learn Table)
 // ============================================================================
 
 const HID_PRESETS = [
@@ -62,7 +62,7 @@ const BLE_EVENT_NAMES = {
 };
 
 const KNOWN_VW_HINTS = {
-  '0x0C': 'Likely: DISC 1 (RCD300/310)',
+  '0x0C': 'Likely: DISC 1 (RCD300)',
   '0x08': 'Likely: DISC 1 (RNS/MFD)',
   '0x8C': 'Likely: DISC 2',
   '0x4C': 'Likely: DISC 3',
@@ -129,7 +129,7 @@ function showToast(msg, isError) {
   el.textContent = msg;
   el.className = 'show ' + (isError ? 'toast-err' : 'toast-ok');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.className = ''; }, 3200);
+  toastTimer = setTimeout(() => { el.className = ''; }, 3600);
 }
 
 function normalizeHex16(raw) {
@@ -185,8 +185,16 @@ function syncInputToPreset(inputId, selectId) {
   sel.value = match ? norm : '__CUSTOM__';
 }
 
+function escapeAttr(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 // ============================================================================
-//  TABLE STATE (preserves unsaved edits while merging newly learned packets)
+//  MAPPING STATE (CD 1..6 Disc Grid + Auto-Learn Table)
 // ============================================================================
 let localRows = [];
 let tableDirty = false;
@@ -196,6 +204,11 @@ let lastHighlightCode = '';
 function setDirty(dirty) {
   tableDirty = dirty;
   document.getElementById('dirtyBadge').classList.toggle('hidden', !dirty);
+  document.getElementById('dirtyBadgeLearn').classList.toggle('hidden', !dirty);
+}
+
+function isDiscRow(row) {
+  return (row.act === 3 || row.act === 4) && row.param >= 1 && row.param <= 6;
 }
 
 function actionBadgeHtml(act) {
@@ -204,15 +217,83 @@ function actionBadgeHtml(act) {
   return '';
 }
 
-function renderTable() {
+function renderDiscGrid() {
+  const grid = document.getElementById('discGrid');
+  const warnEl = document.getElementById('noStickyWarn');
+
+  const discItems = localRows
+    .map((row, idx) => ({ row, idx }))
+    .filter(({ row }) => isDiscRow(row))
+    .sort((a, b) => a.row.param - b.row.param);
+
+  if (discItems.length === 0) {
+    warnEl.classList.add('hidden');
+    grid.innerHTML = '<div class="muted">No disc buttons defined. Click "Reset Disc Defaults" to restore CD 1&ndash;6.</div>';
+    return;
+  }
+
+  const anySticky = discItems.some(({ row }) => row.act === 3);
+  warnEl.classList.toggle('hidden', anySticky);
+
+  let html = '';
+  for (const { row, idx } of discItems) {
+    const isChecked = (row.act === 3);
+    const isActive = (lastHighlightCode && row.code === lastHighlightCode);
+
+    let modeClass = '';
+    let pillHtml = '';
+    if (!anySticky) {
+      modeClass = 'disc-sticky';
+      pillHtml = '<span class="pill pill-sticky">STICKY (auto)</span>';
+    } else if (isChecked) {
+      modeClass = 'disc-sticky';
+      pillHtml = '<span class="pill pill-sticky">STICKY</span>';
+    } else {
+      modeClass = 'disc-momentary';
+      pillHtml = '<span class="pill pill-momentary">MOMENTARY</span>';
+    }
+
+    html += `<div class="disc-tile ${modeClass}${isActive ? ' row-active' : ''}" data-code="${escapeAttr(row.code)}">
+      <div class="disc-tile-head">
+        <div class="disc-tile-title">
+          <span>CD ${row.param}</span>
+          ${pillHtml}
+        </div>
+        <label class="switch-wrap">
+          <input type="checkbox" class="switch" ${isChecked ? 'checked' : ''} onchange="onDiscStickyToggle(${idx}, this.checked)">
+          <span>Sticky</span>
+        </label>
+      </div>
+      <div class="disc-tile-row">
+        <span class="muted">Packet:</span>
+        <input class="input-hex-sm" value="${escapeAttr(row.code)}" oninput="onDiscCode(${idx}, this.value)">
+        <button type="button" class="btn-sm" onclick="testRowHid(${idx})">Test HID</button>
+      </div>
+      <div class="disc-tile-row">
+        <select id="hp_${idx}" class="disc-select-hid" onchange="onRowPreset(${idx}, this.value)">
+          ${buildPresetSelectHtml(row.hid, true)}
+        </select>
+        <input id="hi_${idx}" class="input-hex" value="${escapeAttr(row.hid)}" oninput="onRowHex(${idx}, this.value)">
+      </div>
+    </div>`;
+  }
+
+  grid.innerHTML = html;
+}
+
+function renderLearnedTable() {
   const tbody = document.getElementById('cmdBody');
-  if (!localRows.length) {
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">No button mappings captured yet. Press any button on your radio to learn it automatically, or add one manually.</td></tr>';
+  const learnedItems = localRows
+    .map((row, idx) => ({ row, idx }))
+    .filter(({ row }) => !isDiscRow(row));
+
+  if (!learnedItems.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">No other radio buttons learned yet. Press Next, Prev, Scan, or Mix on the radio to capture them automatically.</td></tr>';
     return;
   }
 
   let html = '';
-  localRows.forEach((row, idx) => {
+  for (const { row, idx } of learnedItems) {
     const isActive = (lastHighlightCode && row.code === lastHighlightCode);
     const isDiscAct = (row.act === 3 || row.act === 4);
     const hint = KNOWN_VW_HINTS[row.code] || '';
@@ -227,9 +308,9 @@ function renderTable() {
       discOpts += `<option value="${d}"${row.param === d ? ' selected' : ''}>CD ${d}</option>`;
     }
 
-    html += `<tr class="${isActive ? 'row-active' : ''}" data-idx="${idx}">
+    html += `<tr class="${isActive ? 'row-active' : ''}" data-code="${escapeAttr(row.code)}">
       <td>
-        <span class="pkt-badge">${row.code}</span>
+        <span class="pkt-badge">${escapeAttr(row.code)}</span>
         ${hint ? `<div class="pkt-hint">${escapeAttr(hint)}</div>` : ''}
       </td>
       <td><input class="input-name" maxlength="15" value="${escapeAttr(row.name)}" oninput="onRowName(${idx}, this.value)"></td>
@@ -251,21 +332,29 @@ function renderTable() {
       <td>
         <div class="cell-stack">
           <button type="button" class="btn-sm" onclick="testRowHid(${idx})">Test</button>
-          <button type="button" class="btn-sm btn-danger" onclick="deleteRow('${row.code}')">Delete</button>
+          <button type="button" class="btn-sm btn-danger" onclick="deleteRow('${escapeAttr(row.code)}')">Delete</button>
         </div>
       </td>
     </tr>`;
-  });
+  }
 
   tbody.innerHTML = html;
 }
 
-function escapeAttr(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+function renderAllMappings() {
+  renderDiscGrid();
+  renderLearnedTable();
+}
+
+function onDiscStickyToggle(idx, checked) {
+  localRows[idx].act = checked ? 3 : 4;
+  setDirty(true);
+  renderDiscGrid();
+}
+
+function onDiscCode(idx, val) {
+  localRows[idx].code = val;
+  setDirty(true);
 }
 
 function onRowName(idx, val) {
@@ -299,7 +388,7 @@ function onRowAction(idx, val) {
     localRows[idx].param = 1;
   }
   setDirty(true);
-  renderTable();
+  renderAllMappings();
 }
 
 function onRowParam(idx, val) {
@@ -343,9 +432,18 @@ function saveAllButtons() {
   });
 }
 
-function clearAllButtons() {
-  if (!confirm('Remove ALL learned and configured buttons?')) return;
-  postForm('/api/btn/reset', { mode: 'clear' }, (txt) => {
+function resetDiscDefaults() {
+  if (!confirm('Restore default CD 1-6 mapping (CD 1-3 Sticky, CD 4-6 Momentary, F1-F6)?')) return;
+  postForm('/api/btn/reset', { mode: 'defaults' }, (txt) => {
+    setDirty(false);
+    showToast(txt, false);
+    fetchStateNow();
+  });
+}
+
+function clearLearnedButtons() {
+  if (!confirm('Remove all extra learned buttons (keeps CD 1-6)?')) return;
+  postForm('/api/btn/reset', { mode: 'learned' }, (txt) => {
     setDirty(false);
     showToast(txt, false);
     fetchStateNow();
@@ -360,7 +458,7 @@ function addManualEntry() {
   const code = normalizeHex8(document.getElementById('addCode').value);
   const hid  = normalizeHex16(document.getElementById('addHid').value);
   const name = (document.getElementById('addName').value || '').replace(/[\t\r\n]/g, ' ').trim();
-  if (!code) { showToast('Enter a valid 1-byte packet hex (e.g. 0x0C)', true); return; }
+  if (!code) { showToast('Enter a valid 1-byte packet hex (e.g. 0xF8)', true); return; }
   if (!hid)  { showToast('Enter a valid 16-bit HID code (e.g. 0x00CD)', true); return; }
 
   const existing = localRows.find((r) => r.code === code);
@@ -377,7 +475,7 @@ function addManualEntry() {
     });
   }
   setDirty(true);
-  renderTable();
+  renderAllMappings();
   document.getElementById('addCode').value = '';
   document.getElementById('addName').value = '';
   showToast('Added ' + code + ' — click Save All Changes to persist', false);
@@ -418,12 +516,12 @@ function togglePrefix() {
 }
 
 function deleteBonds() {
-  const devName = document.getElementById('devTitle').textContent || 'RCD310';
+  const devName = document.getElementById('devTitle').textContent || 'device';
   const msg = `Delete all BLE pairings and reboot?\n\nAfter reboot on your phone:\n1. Bluetooth settings -> ${devName} -> Forget device\n2. Re-pair cleanly so Android refreshes the HID descriptor.`;
   if (!confirm(msg)) return;
   postForm('/api/delbonds', {}, (txt) => {
     showToast(txt, false);
-    setTimeout(() => location.reload(), 15000);
+    setTimeout(() => location.reload(), 18000);
   });
 }
 
@@ -451,6 +549,13 @@ function copyDump() {
 // ============================================================================
 //  STATE POLLING
 // ============================================================================
+function updateActiveHighlights() {
+  document.querySelectorAll('[data-code]').forEach((el) => {
+    const code = el.getAttribute('data-code');
+    el.classList.toggle('row-active', !!(lastHighlightCode && code === lastHighlightCode));
+  });
+}
+
 function applyState(d) {
   if (d.dev) {
     document.getElementById('devTitle').textContent = d.dev + ' CDC Control';
@@ -487,17 +592,12 @@ function applyState(d) {
       const serverJson = JSON.stringify(d.btns);
       if (serverJson !== JSON.stringify(localRows)) {
         localRows = d.btns;
-        renderTable();
+        renderAllMappings();
       } else {
-        // Still update active packet highlight without rebuilding inputs
-        document.querySelectorAll('#cmdBody tr').forEach((tr) => {
-          const idx = parseInt(tr.getAttribute('data-idx'), 10);
-          const row = localRows[idx];
-          tr.classList.toggle('row-active', !!(row && lastHighlightCode && row.code === lastHighlightCode));
-        });
+        updateActiveHighlights();
       }
     } else {
-      // Merge any newly learned packet rows without discarding user edits
+      // Merge newly learned non-disc packets without disrupting active edits
       let added = false;
       for (const srvRow of d.btns) {
         if (!localRows.some((r) => r.code === srvRow.code)) {
@@ -505,7 +605,7 @@ function applyState(d) {
           added = true;
         }
       }
-      if (added) renderTable();
+      if (added) renderLearnedTable();
     }
   }
 

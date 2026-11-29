@@ -1,5 +1,5 @@
 // ============================================================================
-//  btn_map.cpp — Dynamic Command Mapping, Learn Mode & Keepalive NVS Store
+//  btn_map.cpp — Dynamic Command Mapping, Auto-Learn & Keepalive NVS Store
 // ============================================================================
 
 #include "btn_map.h"
@@ -17,7 +17,7 @@ static constexpr const char* NVS_LEGACY_NS_1 = "btncfg";
 static constexpr const char* NVS_LEGACY_NS_2 = "btncfg2";
 
 static constexpr uint32_t CFG_MAGIC          = 0x43444334UL; // "CDC4"
-static constexpr uint16_t CFG_VERSION        = 2;
+static constexpr uint16_t CFG_VERSION        = 3;
 
 static constexpr uint32_t KEEPALIVE_MIN_MS   = 1000U;
 static constexpr uint32_t KEEPALIVE_MAX_MS   = 60000U;
@@ -30,6 +30,21 @@ struct PersistedConfig {
     KeepaliveConfig keepalive;
     CmdEntry        entries[CMD_MAP_MAX_ENTRIES];
 };
+
+// Pre-seeded 6 disc buttons matching classic setup:
+//   - Discs 1..3 Sticky (stays on selected disc)
+//   - Discs 4..6 Momentary (250 ms flash, then returns to active sticky disc)
+// All other radio buttons (Next, Prev, Scan, Mix, etc.) auto-learn on press.
+static const CmdEntry DEFAULT_DISC_ENTRIES[] = {
+    { 0x0C, "DISC_1", 0xF001, RadioAction::DISC_STICKY,    1 },
+    { 0x8C, "DISC_2", 0xF002, RadioAction::DISC_STICKY,    2 },
+    { 0x4C, "DISC_3", 0xF003, RadioAction::DISC_STICKY,    3 },
+    { 0xCC, "DISC_4", 0xF004, RadioAction::DISC_MOMENTARY, 4 },
+    { 0x2C, "DISC_5", 0xF005, RadioAction::DISC_MOMENTARY, 5 },
+    { 0xAC, "DISC_6", 0xF006, RadioAction::DISC_MOMENTARY, 6 },
+};
+static constexpr size_t DEFAULT_DISC_COUNT =
+    sizeof(DEFAULT_DISC_ENTRIES) / sizeof(DEFAULT_DISC_ENTRIES[0]);
 
 static SemaphoreHandle_t s_mapMutex = nullptr;
 static SemaphoreHandle_t s_nvsMutex = nullptr;
@@ -82,16 +97,40 @@ static KeepaliveConfig sanitizeKeepalive(KeepaliveConfig cfg) {
     return cfg;
 }
 
+// If no disc is configured as DISC_STICKY, promote all momentary discs to
+// DISC_STICKY because there is no sticky disc left to return to.
+static bool enforceAtLeastOneStickyDiscLocked() {
+    bool hasSticky    = false;
+    bool hasMomentary = false;
+    for (size_t i = 0; i < s_cfg.entryCount; i++) {
+        if (s_cfg.entries[i].radioAction == RadioAction::DISC_STICKY) {
+            hasSticky = true;
+        } else if (s_cfg.entries[i].radioAction == RadioAction::DISC_MOMENTARY) {
+            hasMomentary = true;
+        }
+    }
+    if (!hasSticky && hasMomentary) {
+        for (size_t i = 0; i < s_cfg.entryCount; i++) {
+            if (s_cfg.entries[i].radioAction == RadioAction::DISC_MOMENTARY) {
+                s_cfg.entries[i].radioAction = RadioAction::DISC_STICKY;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 static void populateDefaultConfigLocked() {
     memset(&s_cfg, 0, sizeof(s_cfg));
     s_cfg.magic      = CFG_MAGIC;
     s_cfg.version    = CFG_VERSION;
-    s_cfg.entryCount = 0; // Start empty; unknown packets are captured automatically
+    s_cfg.entryCount = (uint8_t)DEFAULT_DISC_COUNT;
     s_cfg.keepalive  = sanitizeKeepalive({
         KEEPALIVE_DEFAULT_ENABLED,
         KEEPALIVE_DEFAULT_INTERVAL_MS,
         KEEPALIVE_DEFAULT_HID_CODE
     });
+    memcpy(s_cfg.entries, DEFAULT_DISC_ENTRIES, sizeof(DEFAULT_DISC_ENTRIES));
 }
 
 static int findEntryIndexLocked(uint8_t cmdCode) {
@@ -163,7 +202,7 @@ void btnMap_init() {
         for (size_t i = 0; i < s_cfg.entryCount; i++) {
             sanitizeEntry(s_cfg.entries[i]);
         }
-        s_dirty = false;
+        s_dirty = enforceAtLeastOneStickyDiscLocked();
     } else {
         populateDefaultConfigLocked();
         s_dirty = true;
@@ -173,7 +212,7 @@ void btnMap_init() {
 
     Serial.printf("[BTNM] Loaded %u button mappings (%s)\n",
                   (unsigned)s_cfg.entryCount,
-                  loadedFromNvs ? "NVS" : "empty / auto-learn");
+                  loadedFromNvs ? "NVS" : "default CD 1-6 + auto-learn");
 }
 
 bool btnMap_isDirty() {
@@ -264,7 +303,7 @@ LastRxInfo btnMap_getLastRx() {
     return info;
 }
 
-bool btnMap_replaceAll(const CmdEntry* entries, size_t count) {
+bool btnMap_replaceAll(const CmdEntry* entries, size_t count, bool* outAutoAllSticky) {
     if (count > 0 && entries == nullptr) return false;
     if (count > CMD_MAP_MAX_ENTRIES) count = CMD_MAP_MAX_ENTRIES;
 
@@ -282,9 +321,11 @@ bool btnMap_replaceAll(const CmdEntry* entries, size_t count) {
             s_cfg.entries[s_cfg.entryCount++] = sanitized;
         }
     }
+    bool promoted = enforceAtLeastOneStickyDiscLocked();
     s_dirty = true;
 
     if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+    if (outAutoAllSticky) *outAutoAllSticky = promoted;
     return true;
 }
 
@@ -297,10 +338,12 @@ bool btnMap_upsert(const CmdEntry& entry) {
     int idx = findEntryIndexLocked(sanitized.cmdCode);
     if (idx >= 0) {
         s_cfg.entries[idx] = sanitized;
+        enforceAtLeastOneStickyDiscLocked();
         s_dirty = true;
         ok = true;
     } else if (s_cfg.entryCount < CMD_MAP_MAX_ENTRIES) {
         s_cfg.entries[s_cfg.entryCount++] = sanitized;
+        enforceAtLeastOneStickyDiscLocked();
         s_dirty = true;
         ok = true;
     }
@@ -318,6 +361,7 @@ bool btnMap_remove(uint8_t cmdCode) {
         }
         s_cfg.entryCount--;
         memset(&s_cfg.entries[s_cfg.entryCount], 0, sizeof(CmdEntry));
+        enforceAtLeastOneStickyDiscLocked();
         s_dirty = true;
         removed = true;
     }
@@ -325,12 +369,77 @@ bool btnMap_remove(uint8_t cmdCode) {
     return removed;
 }
 
-void btnMap_clearAll() {
+void btnMap_resetDefaults() {
     if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
-    s_cfg.entryCount = 0;
-    memset(s_cfg.entries, 0, sizeof(s_cfg.entries));
+    KeepaliveConfig preservedKa = s_cfg.keepalive;
+    populateDefaultConfigLocked();
+    s_cfg.keepalive = preservedKa;
     s_dirty = true;
     if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+}
+
+void btnMap_clearLearned() {
+    if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
+    size_t keepCount = 0;
+    for (size_t i = 0; i < s_cfg.entryCount; i++) {
+        RadioAction act = s_cfg.entries[i].radioAction;
+        if (act == RadioAction::DISC_STICKY || act == RadioAction::DISC_MOMENTARY) {
+            if (keepCount != i) {
+                s_cfg.entries[keepCount] = s_cfg.entries[i];
+            }
+            keepCount++;
+        }
+    }
+    if (keepCount < s_cfg.entryCount) {
+        memset(&s_cfg.entries[keepCount], 0,
+               (s_cfg.entryCount - keepCount) * sizeof(CmdEntry));
+        s_cfg.entryCount = (uint8_t)keepCount;
+    }
+    enforceAtLeastOneStickyDiscLocked();
+    s_dirty = true;
+    if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+}
+
+bool btnMap_hasAnyStickyDisc() {
+    bool found = false;
+    if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
+    for (size_t i = 0; i < s_cfg.entryCount; i++) {
+        if (s_cfg.entries[i].radioAction == RadioAction::DISC_STICKY) {
+            found = true;
+            break;
+        }
+    }
+    if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+    return found;
+}
+
+bool btnMap_isDiscSticky(uint8_t disc) {
+    bool found = false;
+    if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
+    for (size_t i = 0; i < s_cfg.entryCount; i++) {
+        if (s_cfg.entries[i].radioAction == RadioAction::DISC_STICKY &&
+            s_cfg.entries[i].actionParam == disc) {
+            found = true;
+            break;
+        }
+    }
+    if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+    return found;
+}
+
+uint8_t btnMap_getDefaultStickyDisc() {
+    uint8_t bestDisc = 0xFF;
+    if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
+    for (size_t i = 0; i < s_cfg.entryCount; i++) {
+        if (s_cfg.entries[i].radioAction == RadioAction::DISC_STICKY) {
+            uint8_t p = s_cfg.entries[i].actionParam;
+            if (p >= 1 && p <= 6 && p < bestDisc) {
+                bestDisc = p;
+            }
+        }
+    }
+    if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+    return (bestDisc <= 6) ? bestDisc : 1;
 }
 
 KeepaliveConfig btnMap_getKeepalive() {
