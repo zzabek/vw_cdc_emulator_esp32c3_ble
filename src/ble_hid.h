@@ -89,3 +89,4 @@ BleHidStats ble_hid_get_stats();
 bool        ble_hid_get_prefix();
 bool        ble_hid_set_prefix(bool on);
 String      ble_hid_events_json();
+uint32_t    ble_hid_get_host_stack_hwm();

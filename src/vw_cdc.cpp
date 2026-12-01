@@ -56,6 +56,8 @@
 #include "bus_log.h"
 #include <Arduino.h>
 #include <driver/gpio.h>
+#include <esp_timer.h>
+#include <soc/gpio_reg.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -371,10 +373,10 @@ static void buildNextTxFrame(uint8_t frame[8]) {
  * into s_rxRing[] for processing inside cdc_loop().
  */
 static void IRAM_ATTR dataOutPulseIsr() {
-    if (s_pinDataFromRadio < 0) return;
+    if (s_pinDataFromRadio < 0 || s_pinDataFromRadio >= 32) return;
 
-    uint32_t nowUs = micros();
-    bool level = (gpio_get_level((gpio_num_t)s_pinDataFromRadio) != 0);
+    uint32_t nowUs = (uint32_t)esp_timer_get_time();
+    bool level = ((REG_READ(GPIO_IN_REG) >> (uint32_t)s_pinDataFromRadio) & 1U) != 0;
 
     if (!level) {
         // Falling edge: start measuring LOW pulse
