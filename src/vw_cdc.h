@@ -72,6 +72,22 @@ void cdc_setScan(bool on);
 void cdc_setPlayTime(uint8_t minutes, uint8_t seconds);
 
 /**
- * @brief Detach (pause=true) or re-attach (pause=false) the DATA OUT RX ISR.
+ * @brief Diagnostic counters for VW CDC bus TX/RX health.
+ */
+struct CdcStats {
+    uint32_t txFrames;
+    uint32_t txAbortedSplits;
+    uint32_t rxFrames;
+    uint32_t rxHelloCount;
+};
+
+/**
+ * @brief Detach (pause=true) or re-attach (pause=false) the DATA OUT RX ISR
+ *        and pause TX frame transmission safely for flash/NVS writes.
  */
 void cdc_pause(bool pause);
+
+/**
+ * @brief Return a thread-safe snapshot of VW CDC TX/RX diagnostic counters.
+ */
+CdcStats cdc_getStats();

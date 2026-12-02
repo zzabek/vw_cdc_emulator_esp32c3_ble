@@ -2,7 +2,7 @@
 //  main.cpp — FreeRTOS Task Orchestration & Radio <-> BLE HID Dispatch
 //
 //  Tasks:
-//    - cdcTask   (prio 3): Runs vw_cdc 62.5 kHz TX bit-bang and RX decoding.
+//    - cdcTask   (prio 12): Runs vw_cdc 62.5 kHz TX bit-bang and RX decoding.
 //    - webuiTask (prio 2): Sends configurable BLE keepalive packets, starts
 //                          SoftAP + Web UI if BLE never connected after boot
 //                          timeout, and drives btWebUI_loop().
@@ -106,12 +106,22 @@ static void webuiTask(void* parameter) {
     (void)parameter;
     Serial.println("[TASK-WEBUI] Started");
     uint32_t lastLogMs       = 0;
+    uint32_t lastAdvCheckMs  = 0;
     uint32_t lastKeepaliveMs = millis();
 
     for (;;) {
         uint32_t nowMs     = millis();
         uint32_t elapsedMs = nowMs - g_bootTimeMs;
         bool bleConnected  = ble_hid_is_connected();
+
+        // Keep BLE advertising alive if controller/host failed to restart it
+        if (!bleConnected && !ble_hid_is_suspended() &&
+            (nowMs - lastAdvCheckMs >= 2000U)) {
+            lastAdvCheckMs = nowMs;
+            if (!ble_hid_is_advertising()) {
+                ble_hid_start_advertising();
+            }
+        }
 
         // Configurable periodic BLE HID keepalive (skipped during OTA)
         KeepaliveConfig ka = btnMap_getKeepalive();
@@ -330,9 +340,9 @@ void setup() {
 
     g_cmdQueue = xQueueCreate(10, sizeof(uint8_t));
 
-    // Order matters: start CDC task (prio 3) before ble_hid_init() blocks setup
+    // Order matters: start CDC task (prio 12) before ble_hid_init() blocks setup
     Serial.println("[SETUP] Creating CDC task...");
-    xTaskCreate(cdcTask, "CDC", CDC_TASK_STACK_SIZE, NULL, 3, NULL);
+    xTaskCreate(cdcTask, "CDC", CDC_TASK_STACK_SIZE, NULL, 12, NULL);
 
     Serial.println("[SETUP] Initializing BLE HID...");
     ble_hid_init();

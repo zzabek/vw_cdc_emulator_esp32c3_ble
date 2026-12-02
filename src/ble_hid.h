@@ -71,6 +71,7 @@ void ble_hid_suspend(bool suspend);
 bool ble_hid_ever_connected();
 bool ble_hid_is_connected();
 bool ble_hid_is_advertising();
+bool ble_hid_is_suspended();
 void ble_hid_start_advertising();
 void ble_hid_stop_advertising();
 

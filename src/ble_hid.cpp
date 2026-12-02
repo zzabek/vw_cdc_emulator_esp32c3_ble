@@ -537,6 +537,7 @@ bool ble_hid_is_connected()   { return s_deviceConnected; }
 bool ble_hid_is_advertising() {
     return s_bleInitialized && NimBLEDevice::getAdvertising()->isAdvertising();
 }
+bool ble_hid_is_suspended()   { return s_bleSuspended; }
 bool ble_hid_ever_connected() { return s_bleEverConnected; }
 
 bool ble_hid_delete_bonds() {

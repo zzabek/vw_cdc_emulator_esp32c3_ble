@@ -9,8 +9,10 @@
 //  1. TX Channel (ESP -> Radio, CLOCK + DATA IN, 62.5 kHz SPI Mode 1 bit-bang):
 //     - The emulator generates its own clock (8 us HIGH, 8 us LOW = 16 us/bit)
 //       with an 874 us inter-byte pause between bytes 0..6 of each 8-byte frame.
-//       Software bit-bang is used instead of the ESP32 Arduino core 3.x SPI API
-//       because the hardware driver does not offer deterministic inter-byte gaps.
+//       Each 8-bit byte (128 us) executes from IRAM/ROM inside a short critical
+//       section using direct GPIO W1TS/W1TC registers so BLE/Wi-Fi/AsyncTCP
+//       cannot stall CLOCK mid-byte, while interrupts stay enabled during each
+//       874 us inter-byte pause and between frames.
 //     - Frames are transmitted every 50 ms (~20 Hz) via a 4-stage startup
 //       handshake that mimics a physical Panasonic/Sony VW CD changer:
 //         [1] SEQ_ANNOUNCE_PRESENCE (20 frames on boot, 10 after 0xE4 hello):
@@ -35,10 +37,11 @@
 //
 //  2. RX Channel (Radio -> ESP, DATA OUT, Pulse-Width Modulated):
 //     - The head unit encodes commands as LOW pulse widths on DATA OUT:
-//         <  256 us : electrical noise (ignored)
-//         >= 3200 us: START marker (~4500 us) -> begins a new 32-bit frame
-//         >= 1248 us: logic '1' (~1700 us)
-//         otherwise : logic '0' (~570 us)
+//         <  256 us        : electrical noise (ignored)
+//         3200..7000 us    : START marker (~4500 us) -> begins a new 32-bit frame
+//         >  7000 us       : stale/masked pulse -> reset incomplete RX frame
+//         >= 1248 us       : logic '1' (~1700 us)
+//         otherwise        : logic '0' (~570 us)
 //     - dataOutPulseIsr() runs in IRAM, assembles bits MSB-first into bytes,
 //       and pushes completed bytes into a lock-free SPSC ring buffer.
 //     - dispatchReceivedCommands() drains the ring buffer in CDC task context,
@@ -56,6 +59,7 @@
 #include "bus_log.h"
 #include <Arduino.h>
 #include <driver/gpio.h>
+#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <soc/gpio_reg.h>
 #include "freertos/FreeRTOS.h"
@@ -66,23 +70,25 @@
 // ============================================================================
 
 // RX command frame header & timing thresholds (verified on VW RCD300/RCD310)
-static constexpr uint8_t  CMD_HEADER_BYTE0      = 0x53;
-static constexpr uint8_t  CMD_HEADER_BYTE1      = 0x2C;
-static constexpr uint32_t RX_PULSE_MIN_VALID_US = 256;
-static constexpr uint32_t RX_PULSE_MIN_BIT1_US  = 1248;
-static constexpr uint32_t RX_PULSE_MIN_START_US = 3200;
-static constexpr uint8_t  RX_FRAME_BITS         = 32;
-static constexpr uint8_t  RX_RING_SIZE          = 24;   // 6 command frames buffer
+static constexpr uint8_t  CMD_HEADER_BYTE0        = 0x53;
+static constexpr uint8_t  CMD_HEADER_BYTE1        = 0x2C;
+static constexpr uint32_t RX_PULSE_MIN_VALID_US   = 256;
+static constexpr uint32_t RX_PULSE_MIN_BIT1_US    = 1248;
+static constexpr uint32_t RX_PULSE_MIN_START_US   = 3200;
+static constexpr uint32_t RX_PULSE_MAX_START_US   = 7000; // Guard against NVS-masked edges
+static constexpr uint8_t  RX_FRAME_BITS           = 32;
+static constexpr uint8_t  RX_RING_SIZE            = 24;   // 6 command frames buffer
 
 // Protocol-internal RX control commands (not forwarded as user buttons)
-static constexpr uint8_t  RX_CMD_HOLD_REPEAT    = 0x14;
-static constexpr uint8_t  RX_CMD_DISC_ACK       = 0x38;
-static constexpr uint8_t  RX_CMD_RADIO_HELLO    = 0xE4;
+static constexpr uint8_t  RX_CMD_HOLD_REPEAT      = 0x14;
+static constexpr uint8_t  RX_CMD_DISC_ACK         = 0x38;
+static constexpr uint8_t  RX_CMD_RADIO_HELLO      = 0xE4;
 
 // TX bit-bang timing & cadence
-static constexpr uint32_t TX_HALF_BIT_US        = 8;    // 16 us/bit = 62.5 kHz
-static constexpr uint32_t TX_INTERBYTE_GAP_US   = 874;  // Pause after bytes 0..6
-static constexpr uint32_t TX_FRAME_INTERVAL_MS  = 50;   // ~20 frames/s
+static constexpr uint32_t TX_HALF_BIT_US          = 8;    // 16 us/bit = 62.5 kHz
+static constexpr uint32_t TX_INTERBYTE_GAP_US     = 874;  // Pause after bytes 0..6
+static constexpr uint32_t TX_MAX_INTERBYTE_GAP_US = 3500; // Abort split frame if RF/NVS stalled gap
+static constexpr uint32_t TX_FRAME_INTERVAL_MS    = 50;   // ~20 frames/s
 
 // TX frame headers, trailers & field encodings
 static constexpr uint8_t  TX_HDR_IDLE           = 0x74;
@@ -122,13 +128,19 @@ static int s_pinClockToRadio  = -1;
 static int s_pinDataToRadio   = -1;
 static int s_pinDataFromRadio = -1;
 
+static uint32_t           s_clkBitMask      = 0;
+static uint32_t           s_dataBitMask     = 0;
+
 static CdcCommandCallback s_commandCallback = nullptr;
 static portMUX_TYPE       s_cdcMux          = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE       s_txMux           = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t  s_pauseMutex      = nullptr;
+static SemaphoreHandle_t  s_txMutex         = nullptr;
 static uint32_t           s_pauseDepth      = 0;
+static volatile bool      s_txPaused        = false;
 
 // ============================================================================
-//  EMULATED CHANGER STATE (protected by s_cdcMux across cdcTask & loopTask)
+//  EMULATED CHANGER STATE & COUNTERS (protected by s_cdcMux)
 // ============================================================================
 enum class TxSequenceState : uint8_t {
     ANNOUNCE_PRESENCE,
@@ -150,6 +162,11 @@ static TxSequenceState s_sequenceState    = TxSequenceState::ANNOUNCE_PRESENCE;
 static uint16_t        s_phaseFrameIndex  = 0;
 static uint16_t        s_phaseFrameTarget = PHASE_FRAMES_ANNOUNCE_BOOT;
 static uint8_t         s_discAnnounceByte = TX_SLOT_ANNOUNCE_FIRST;
+
+static uint32_t        s_txFrameCount     = 0;
+static uint32_t        s_txAbortedSplits  = 0;
+static uint32_t        s_rxFrameCount     = 0;
+static uint32_t        s_rxHelloCount     = 0;
 
 // Exclusive to cdcTask (single caller of cdc_loop)
 static uint32_t        s_lastStatusFrameMs = 0;
@@ -207,33 +224,72 @@ static void resetRxDecoderState(bool clearRingIndices) {
 }
 
 /**
- * @brief Bit-bang a single bit onto CLOCK and DATA IN (SPI Mode 1).
+ * @brief Bit-bang one 8-bit byte onto CLOCK and DATA IN (SPI Mode 1) atomically.
  *
- * Rising CLK drives the data bit, holds 8 us, then falling CLK lets the radio
- * sample the line followed by another 8 us hold.
+ * Keeps the 128 us byte window free from FreeRTOS/BLE/Wi-Fi preemption using
+ * IRAM/ROM primitives only, leaving the 874 us inter-byte gaps interruptible.
  */
-static void txSendOneBit(bool bit) {
-    digitalWrite(s_pinClockToRadio, HIGH);
-    digitalWrite(s_pinDataToRadio, bit ? HIGH : LOW);
-    delayMicroseconds(TX_HALF_BIT_US);
-    digitalWrite(s_pinClockToRadio, LOW);
-    delayMicroseconds(TX_HALF_BIT_US);
+static void IRAM_ATTR txSendOneByte(uint8_t byteVal) {
+    const uint32_t clkMask  = s_clkBitMask;
+    const uint32_t dataMask = s_dataBitMask;
+
+    portENTER_CRITICAL(&s_txMux);
+    for (int bitIdx = 7; bitIdx >= 0; --bitIdx) {
+        if (((byteVal >> bitIdx) & 0x01U) != 0) {
+            REG_WRITE(GPIO_OUT_W1TS_REG, clkMask | dataMask);
+        } else {
+            REG_WRITE(GPIO_OUT_W1TS_REG, clkMask);
+            REG_WRITE(GPIO_OUT_W1TC_REG, dataMask);
+        }
+        esp_rom_delay_us(TX_HALF_BIT_US);
+        REG_WRITE(GPIO_OUT_W1TC_REG, clkMask);
+        esp_rom_delay_us(TX_HALF_BIT_US);
+    }
+    portEXIT_CRITICAL(&s_txMux);
 }
 
 /**
  * @brief Transmit an 8-byte status frame MSB-first and return lines to idle LOW.
  */
 static void sendFrameToRadio(const uint8_t frame[8]) {
-    for (int byteIdx = 0; byteIdx < 8; ++byteIdx) {
-        for (int bitIdx = 7; bitIdx >= 0; --bitIdx) {
-            txSendOneBit(((frame[byteIdx] >> bitIdx) & 0x01) != 0);
-        }
-        if (byteIdx < 7) {
-            delayMicroseconds(TX_INTERBYTE_GAP_US);
-        }
+    if (s_clkBitMask == 0 || s_dataBitMask == 0) return;
+
+    if (s_txMutex) {
+        xSemaphoreTake(s_txMutex, portMAX_DELAY);
     }
-    digitalWrite(s_pinClockToRadio, LOW);
-    digitalWrite(s_pinDataToRadio,  LOW);
+    if (s_txPaused) {
+        if (s_txMutex) xSemaphoreGive(s_txMutex);
+        return;
+    }
+
+    int64_t byteEndUs = 0;
+    for (int byteIdx = 0; byteIdx < 8; ++byteIdx) {
+        if (byteIdx > 0) {
+            while ((esp_timer_get_time() - byteEndUs) < (int64_t)TX_INTERBYTE_GAP_US) {
+                // Keep interrupts enabled during the 874 us inter-byte pause
+            }
+            int64_t actualGapUs = esp_timer_get_time() - byteEndUs;
+            if (actualGapUs > (int64_t)TX_MAX_INTERBYTE_GAP_US) {
+                REG_WRITE(GPIO_OUT_W1TC_REG, s_clkBitMask | s_dataBitMask);
+                portENTER_CRITICAL(&s_cdcMux);
+                s_txAbortedSplits++;
+                portEXIT_CRITICAL(&s_cdcMux);
+                if (s_txMutex) xSemaphoreGive(s_txMutex);
+                return;
+            }
+        }
+        txSendOneByte(frame[byteIdx]);
+        byteEndUs = esp_timer_get_time();
+    }
+
+    REG_WRITE(GPIO_OUT_W1TC_REG, s_clkBitMask | s_dataBitMask);
+    portENTER_CRITICAL(&s_cdcMux);
+    s_txFrameCount++;
+    portEXIT_CRITICAL(&s_cdcMux);
+
+    if (s_txMutex) {
+        xSemaphoreGive(s_txMutex);
+    }
 }
 
 /**
@@ -391,6 +447,10 @@ static void IRAM_ATTR dataOutPulseIsr() {
     s_rxInsideLowPulse = false;
 
     if (lowDurationUs < RX_PULSE_MIN_VALID_US) return;
+    if (lowDurationUs > RX_PULSE_MAX_START_US) {
+        s_rxFrameInProgress = false;
+        return;
+    }
 
     if (lowDurationUs >= RX_PULSE_MIN_START_US) {
         s_rxFrameInProgress = true;
@@ -448,6 +508,13 @@ static void dispatchReceivedCommands() {
             continue;
         }
 
+        portENTER_CRITICAL(&s_cdcMux);
+        s_rxFrameCount++;
+        if (b2 == RX_CMD_RADIO_HELLO) {
+            s_rxHelloCount++;
+        }
+        portEXIT_CRITICAL(&s_cdcMux);
+
         if (b2 == RX_CMD_HOLD_REPEAT) {
             busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (hold repeat)",
                         b0, b1, b2, b3);
@@ -489,11 +556,17 @@ void cdc_init(int clockPin, int dataToRadioPin, int dataFromRadioPin,
     if (!s_pauseMutex) {
         s_pauseMutex = xSemaphoreCreateMutex();
     }
+    if (!s_txMutex) {
+        s_txMutex = xSemaphoreCreateMutex();
+    }
     s_pauseDepth = 0;
+    s_txPaused   = false;
 
     s_pinClockToRadio  = clockPin;
     s_pinDataToRadio   = dataToRadioPin;
     s_pinDataFromRadio = dataFromRadioPin;
+    s_clkBitMask  = (clockPin >= 0 && clockPin < 32) ? (1UL << (uint32_t)clockPin) : 0;
+    s_dataBitMask = (dataToRadioPin >= 0 && dataToRadioPin < 32) ? (1UL << (uint32_t)dataToRadioPin) : 0;
     s_commandCallback  = onCommand;
 
     pinMode(s_pinClockToRadio, OUTPUT);
@@ -522,6 +595,10 @@ void cdc_init(int clockPin, int dataToRadioPin, int dataFromRadioPin,
     s_phaseFrameIndex  = 0;
     s_phaseFrameTarget = PHASE_FRAMES_ANNOUNCE_BOOT;
     s_discAnnounceByte = TX_SLOT_ANNOUNCE_FIRST;
+    s_txFrameCount     = 0;
+    s_txAbortedSplits  = 0;
+    s_rxFrameCount     = 0;
+    s_rxHelloCount     = 0;
     portEXIT_CRITICAL(&s_cdcMux);
 
     s_lastStatusFrameMs = millis();
@@ -591,21 +668,42 @@ void cdc_setPlayTime(uint8_t minutes, uint8_t seconds) {
 }
 
 void cdc_pause(bool pause) {
-    if (s_pinDataFromRadio < 0) return;
-
     if (s_pauseMutex) xSemaphoreTake(s_pauseMutex, portMAX_DELAY);
     if (pause) {
         if (s_pauseDepth == 0) {
-            detachInterrupt(digitalPinToInterrupt(s_pinDataFromRadio));
+            s_txPaused = true;
+            // Lock order is strictly s_pauseMutex -> s_txMutex; wait for any
+            // in-flight TX frame to finish before NVS/flash writes proceed.
+            if (s_txMutex) {
+                xSemaphoreTake(s_txMutex, portMAX_DELAY);
+                xSemaphoreGive(s_txMutex);
+            }
+            if (s_pinDataFromRadio >= 0) {
+                detachInterrupt(digitalPinToInterrupt(s_pinDataFromRadio));
+            }
         }
         s_pauseDepth++;
     } else if (s_pauseDepth > 0) {
         s_pauseDepth--;
         if (s_pauseDepth == 0) {
             resetRxDecoderState(false);
-            attachInterrupt(digitalPinToInterrupt(s_pinDataFromRadio),
-                            dataOutPulseIsr, CHANGE);
+            if (s_pinDataFromRadio >= 0) {
+                attachInterrupt(digitalPinToInterrupt(s_pinDataFromRadio),
+                                dataOutPulseIsr, CHANGE);
+            }
+            s_txPaused = false;
         }
     }
     if (s_pauseMutex) xSemaphoreGive(s_pauseMutex);
+}
+
+CdcStats cdc_getStats() {
+    CdcStats stats = {};
+    portENTER_CRITICAL(&s_cdcMux);
+    stats.txFrames        = s_txFrameCount;
+    stats.txAbortedSplits = s_txAbortedSplits;
+    stats.rxFrames        = s_rxFrameCount;
+    stats.rxHelloCount    = s_rxHelloCount;
+    portEXIT_CRITICAL(&s_cdcMux);
+    return stats;
 }

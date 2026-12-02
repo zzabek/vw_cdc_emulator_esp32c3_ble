@@ -381,6 +381,11 @@ static String buildDiagDump() {
     s += "resetReason=" + String(resetReasonName(rst)) + " (" + String((int)rst) + ")\n";
     s += "minFreeHeap=" + String((unsigned long)ESP.getMinFreeHeap()) +
          " | nimbleStackHwm=" + String((unsigned long)ble_hid_get_host_stack_hwm()) + "\n";
+    CdcStats cdc = cdc_getStats();
+    s += "cdcTxFrames=" + String((unsigned long)cdc.txFrames) +
+         " | cdcTxSplits=" + String((unsigned long)cdc.txAbortedSplits) +
+         " | cdcRxFrames=" + String((unsigned long)cdc.rxFrames) +
+         " | cdcRxHello=" + String((unsigned long)cdc.rxHelloCount) + "\n";
     return s;
 }
 
