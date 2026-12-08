@@ -285,10 +285,12 @@ static void handleRadioCommand(uint8_t cmdCode) {
     case RadioAction::SCAN_TOGGLE:
         g_scanOn = !g_scanOn;
         cdc_setScan(g_scanOn);
+        busLog_push(BusLogCat::SYS, "Radio mode: SCAN %s", g_scanOn ? "ON" : "OFF");
         break;
     case RadioAction::RANDOM_TOGGLE:
         g_randomOn = !g_randomOn;
         cdc_setRandom(g_randomOn);
+        busLog_push(BusLogCat::SYS, "Radio mode: MIX %s", g_randomOn ? "ON" : "OFF");
         break;
     case RadioAction::NONE:
     default:
@@ -321,8 +323,19 @@ static const char* resetReasonName(esp_reset_reason_t reason) {
 //  SETUP & LOOP
 // ============================================================================
 void setup() {
+    // Clamp TX bus lines LOW immediately before any init delay
+    pinMode(CDC_CLK_PIN, OUTPUT);
+    pinMode(CDC_DATA_IN_PIN, OUTPUT);
+    digitalWrite(CDC_CLK_PIN, LOW);
+    digitalWrite(CDC_DATA_IN_PIN, LOW);
+
+#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE && defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+    Serial.setTxTimeoutMs(0);
+#endif
     Serial.begin(115200);
-    delay(200); // Short delay: radio probes for CDC immediately at ignition
+#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE && defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+    Serial.setTxTimeoutMs(0);
+#endif
 
     esp_reset_reason_t rst = esp_reset_reason();
     Serial.println("========================================");
