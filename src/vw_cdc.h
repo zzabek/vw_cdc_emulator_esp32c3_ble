@@ -67,6 +67,31 @@ void cdc_setRandom(bool on);
 void cdc_setScan(bool on);
 
 /**
+ * @brief Set both SCAN and MIX flags atomically in PLAYING frames.
+ */
+void cdc_setPlayMode(bool scanOn, bool randomOn);
+
+/**
+ * @brief Atomically invert SCAN flag and return the new state.
+ */
+bool cdc_toggleScan();
+
+/**
+ * @brief Atomically invert MIX / Random flag and return the new state.
+ */
+bool cdc_toggleRandom();
+
+/**
+ * @brief Return thread-safe current SCAN indicator state.
+ */
+bool cdc_isScan();
+
+/**
+ * @brief Return thread-safe current MIX / Random indicator state.
+ */
+bool cdc_isRandom();
+
+/**
  * @brief Reset or set the elapsed mm:ss playback counter displayed on the radio.
  */
 void cdc_setPlayTime(uint8_t minutes, uint8_t seconds);

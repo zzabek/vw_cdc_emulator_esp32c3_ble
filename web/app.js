@@ -47,9 +47,30 @@ const RADIO_ACTIONS = [
   [2, 'Track -1 (Prev)'],
   [3, 'Sticky Disc (stays on disc)'],
   [4, 'Momentary Disc (flash 250ms & return)'],
-  [5, 'Toggle SCAN indicator'],
-  [6, 'Toggle MIX indicator'],
+  [5, 'Toggle SCAN'],
+  [6, 'Toggle MIX'],
+  [7, 'SCAN ON'],
+  [8, 'PLAY normal (SCAN & MIX off)'],
 ];
+
+const EXTRA_ACTIONS = [
+  [0, 'None'],
+  [1, 'Track +1 (Next)'],
+  [2, 'Track -1 (Prev)'],
+  [5, 'Toggle SCAN'],
+  [7, 'SCAN ON'],
+  [8, 'PLAY normal (SCAN & MIX off)'],
+  [6, 'Toggle MIX'],
+];
+
+const EXTRA_BADGE_LABELS = {
+  1: '+Track',
+  2: '-Track',
+  5: '+SCAN',
+  6: '+MIX',
+  7: '+SCAN ON',
+  8: '+PLAY',
+};
 
 const BLE_EVENT_NAMES = {
   1: 'CONNECT',
@@ -63,7 +84,7 @@ const BLE_EVENT_NAMES = {
 
 const KNOWN_VW_HINTS = {
   '0x0C': 'Likely: DISC 1 (RCD300)',
-  '0x08': 'Likely: DISC 1 (RNS/MFD)',
+  '0x08': 'Likely: PLAY NORMAL (exit SCAN/MIX) / CD1 on RNS',
   '0x8C': 'Likely: DISC 2',
   '0x4C': 'Likely: DISC 3',
   '0xCC': 'Likely: DISC 4',
@@ -249,7 +270,24 @@ function isDiscRow(row) {
 function actionBadgeHtml(act) {
   if (act === 3) return '<span class="pill pill-sticky">Sticky</span>';
   if (act === 4) return '<span class="pill pill-momentary">Momentary</span>';
+  if (act === 5 || act === 7) return '<span class="pill pill-info">SCAN</span>';
+  if (act === 6) return '<span class="pill pill-info">MIX</span>';
+  if (act === 8) return '<span class="pill pill-ok">PLAY</span>';
   return '';
+}
+
+function extraActionBadgeHtml(xact) {
+  const lbl = EXTRA_BADGE_LABELS[xact];
+  return lbl ? `<span class="pill pill-info">${escapeHtml(lbl)}</span>` : '';
+}
+
+function buildExtraSelectHtml(selectedVal) {
+  const cur = parseInt(selectedVal, 10) || 0;
+  let html = '';
+  for (const [val, label] of EXTRA_ACTIONS) {
+    html += `<option value="${val}"${cur === val ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+  }
+  return html;
 }
 
 function renderDiscGrid() {
@@ -298,6 +336,7 @@ function renderDiscGrid() {
         <div class="disc-tile-title">
           <span>CD ${row.param}</span>
           ${pillHtml}
+          ${extraActionBadgeHtml(row.xact)}
         </div>
         <label class="switch-wrap">
           <input type="checkbox" class="switch" ${isChecked ? 'checked' : ''} onchange="onDiscStickyToggle(${idx}, this.checked)">
@@ -306,6 +345,12 @@ function renderDiscGrid() {
       <div class="disc-tile-row">
         <select id="hp_${idx}" class="disc-select-hid" onchange="onRowPreset(${idx}, this.value)">
           ${buildPresetSelectHtml(row.hid, true)}
+        </select>
+      </div>
+      <div class="disc-tile-row">
+        <span class="disc-tile-label">Extra action</span>
+        <select class="disc-select-hid" onchange="onRowExtra(${idx}, this.value)">
+          ${buildExtraSelectHtml(row.xact)}
         </select>
       </div>
       <div class="disc-tile-row">
@@ -425,8 +470,13 @@ function onRowHex(idx, val) {
 function onRowAction(idx, val) {
   const act = parseInt(val, 10) || 0;
   localRows[idx].act = act;
-  if ((act === 3 || act === 4) && (localRows[idx].param < 1 || localRows[idx].param > 6)) {
-    localRows[idx].param = 1;
+  if (act === 3 || act === 4) {
+    if (localRows[idx].param < 1 || localRows[idx].param > 6) {
+      localRows[idx].param = 1;
+    }
+  } else {
+    localRows[idx].param = 0;
+    localRows[idx].xact = 0;
   }
   setDirty(true);
   renderAllMappings();
@@ -435,6 +485,12 @@ function onRowAction(idx, val) {
 function onRowParam(idx, val) {
   localRows[idx].param = parseInt(val, 10) || 1;
   setDirty(true);
+}
+
+function onRowExtra(idx, val) {
+  localRows[idx].xact = parseInt(val, 10) || 0;
+  setDirty(true);
+  renderDiscGrid();
 }
 
 function testRowHid(idx) {
@@ -462,8 +518,10 @@ function buildRowsPayload(rows) {
     if (!code) return { err: 'Invalid packet code: ' + row.code };
     if (!hid)  return { err: 'Invalid HID hex in ' + row.name + ': ' + row.hid };
     const cleanName = (row.name || ('CMD_' + code)).replace(/[\t\r\n]/g, ' ').trim();
-    const param = (row.act === 3 || row.act === 4) ? (row.param || 1) : 0;
-    lines.push(`${code}\t${cleanName}\t${hid}\t${row.act}\t${param}`);
+    const isDisc = (row.act === 3 || row.act === 4);
+    const param  = isDisc ? (row.param || 1) : 0;
+    const xact   = isDisc ? (parseInt(row.xact, 10) || 0) : 0;
+    lines.push(`${code}\t${cleanName}\t${hid}\t${row.act}\t${param}\t${xact}`);
   }
   return { payload: lines.join('\n') };
 }
@@ -521,6 +579,7 @@ function addManualEntry() {
       hid,
       act: 0,
       param: 0,
+      xact: 0,
     });
   }
   setDirty(true);

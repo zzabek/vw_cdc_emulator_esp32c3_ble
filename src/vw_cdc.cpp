@@ -33,7 +33,7 @@
 //               f2 = 0xFF - BCD(track)
 //               f3 = 0xFF - BCD(minutes)
 //               f4 = 0xFF - BCD(seconds)
-//               f5 = playbackModeByte (0xFF=PLAY, 0xFB=MIX, 0x2F=SCAN, 0x2B=both)
+//               f5 = playbackModeByte (0xFF=PLAY, 0xDF=MIX, 0xEF=SCAN, 0xCF=both)
 //               f6 = 0xCF (PLAY flags)
 //               f7 = 0x3C (PLAY frame trailer, always f0 ^ 0x08)
 //
@@ -59,6 +59,7 @@
 
 #include "vw_cdc.h"
 #include "bus_log.h"
+#include "config.h"
 #include <Arduino.h>
 #include <driver/gpio.h>
 #include <esp_rom_sys.h>
@@ -116,11 +117,11 @@ static constexpr uint8_t  TX_SLOT_ANNOUNCE_BASE  = 0x2F; // f1 = 0x2F - disc (0x
 static constexpr uint8_t  TX_SLOT_ANNOUNCE_FIRST = 0x2E;
 static constexpr uint8_t  TX_SLOT_ANNOUNCE_LAST  = 0x29;
 
-// Byte 5 (playback mode) active-low wire bytes (vwcdpic-2.8pre3 / ~vwcdpic-2.7d)
+// Byte 5 (playback mode) active-low wire bytes (VW RCD300-1 / vwcdavr / OEM 6-CD changer)
 static constexpr uint8_t  TX_MODE_NORMAL        = 0xFF; // ~0x00: PLAY (normal)
-static constexpr uint8_t  TX_MODE_MIX           = 0xFB; // ~0x04: MIX / Random
-static constexpr uint8_t  TX_MODE_SCAN          = 0x2F; // ~0xD0: SCAN
-static constexpr uint8_t  TX_MODE_MIX_SCAN      = 0x2B; // ~0xD4: MIX + SCAN
+static constexpr uint8_t  TX_MODE_MIX           = 0xDF; // ~0x20: MIX / Random (bit 5 low)
+static constexpr uint8_t  TX_MODE_SCAN          = 0xEF; // ~0x10: SCAN (bit 4 low)
+static constexpr uint8_t  TX_MODE_MIX_SCAN      = 0xCF; // ~0x30: MIX + SCAN (bits 4 & 5 low)
 
 // Startup state machine phase frame counts (~30 ms cadence)
 static constexpr uint16_t PHASE_FRAMES_ANNOUNCE_BOOT  = 30; // ~900 ms
@@ -165,6 +166,7 @@ static uint8_t         s_playbackModeByte = TX_MODE_NORMAL;
 static uint8_t         s_playTimeMinutes  = 0;
 static uint8_t         s_playTimeSeconds  = 0;
 static uint32_t        s_lastSecondTickMs = 0;
+static uint32_t        s_scanOnSinceMs    = 0;
 
 static TxSequenceState s_sequenceState      = TxSequenceState::ANNOUNCE_PRESENCE;
 static uint16_t        s_phaseFrameIndex    = 0;
@@ -216,6 +218,22 @@ static void updatePlaybackModeByteLocked() {
     else if (s_scanOn)               s_playbackModeByte = TX_MODE_SCAN;
     else if (s_randomOn)             s_playbackModeByte = TX_MODE_MIX;
     else                             s_playbackModeByte = TX_MODE_NORMAL;
+}
+
+/**
+ * @brief Update SCAN/MIX flags, timestamp SCAN activation, and recompute byte 5.
+ * @return true if s_playbackModeByte changed.
+ * @note  Caller must hold s_cdcMux.
+ */
+static bool setPlayModeLocked(bool scanOn, bool randomOn, uint32_t nowMs) {
+    if (scanOn && !s_scanOn) {
+        s_scanOnSinceMs = nowMs;
+    }
+    s_scanOn   = scanOn;
+    s_randomOn = randomOn;
+    uint8_t prevByte = s_playbackModeByte;
+    updatePlaybackModeByteLocked();
+    return (s_playbackModeByte != prevByte);
 }
 
 /**
@@ -536,13 +554,18 @@ static void IRAM_ATTR dataOutPulseIsr() {
 // ============================================================================
 
 /**
- * @brief Queue a 2-frame ACK and transition into LOAD_DISC (always or on IDLE wake).
+ * @brief Queue a 2-frame ACK and transition into LOAD_DISC if waking from IDLE
+ *        (or from ANNOUNCE_PRESENCE on 0xE4 enable).
  * @note  Caller must hold s_cdcMux.
  */
-static void queueAckAndLoadDiscLocked(bool onlyIfIdle, uint16_t targetFrames,
-                                      bool resetPlayClock, uint32_t nowMs) {
+static void queueAckAndMaybeLoadDiscLocked(bool wakeFromAnnounce, uint16_t targetFrames,
+                                           bool resetPlayClock, uint32_t nowMs) {
     s_ackFramesRemaining = TX_ACK_FRAME_COUNT;
-    if (onlyIfIdle && s_sequenceState != TxSequenceState::IDLE) {
+    s_forceImmediateTx   = true;
+
+    bool shouldLoad = (s_sequenceState == TxSequenceState::IDLE) ||
+                      (wakeFromAnnounce && s_sequenceState == TxSequenceState::ANNOUNCE_PRESENCE);
+    if (!shouldLoad) {
         return;
     }
     if (s_sequenceState != TxSequenceState::LOAD_DISC) {
@@ -556,7 +579,6 @@ static void queueAckAndLoadDiscLocked(bool onlyIfIdle, uint16_t targetFrames,
         s_playTimeSeconds  = 0;
         s_lastSecondTickMs = nowMs;
     }
-    s_forceImmediateTx = true;
 }
 
 /**
@@ -582,6 +604,12 @@ static void dispatchReceivedCommands() {
             continue;
         }
 
+        if (b2 == 0x00U) {
+            // Ignore periodic zero-poll frame (53 2C 00 FF)
+            s_rxReadIdx = (uint8_t)((s_rxReadIdx + 4U) % RX_RING_SIZE);
+            continue;
+        }
+
         portENTER_CRITICAL(&s_cdcMux);
         s_rxFrameCount++;
         if (b2 == RX_CMD_RADIO_HELLO) {
@@ -595,28 +623,30 @@ static void dispatchReceivedCommands() {
         } else if (b2 == RX_CMD_RADIO_DISABLE) {
             busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (radio disable)",
                         b0, b1, b2, b3);
+            uint32_t nowMs = millis();
             portENTER_CRITICAL(&s_cdcMux);
             s_ackFramesRemaining = TX_ACK_FRAME_COUNT;
             s_sequenceState      = TxSequenceState::IDLE;
             s_phaseFrameIndex    = 0;
+            setPlayModeLocked(false, false, nowMs);
             portEXIT_CRITICAL(&s_cdcMux);
             s_forceImmediateTx = true;
         } else if (b2 == RX_CMD_DISC_ACK) {
             busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (disc ACK)",
                         b0, b1, b2, b3);
             portENTER_CRITICAL(&s_cdcMux);
-            queueAckAndLoadDiscLocked(true, PHASE_FRAMES_LOAD_BOOT, false, 0);
+            queueAckAndMaybeLoadDiscLocked(false, PHASE_FRAMES_LOAD_BOOT, false, 0);
             portEXIT_CRITICAL(&s_cdcMux);
         } else if (b2 == RX_CMD_RADIO_HELLO) {
             busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (radio enable)",
                         b0, b1, b2, b3);
             uint32_t nowMs = millis();
             portENTER_CRITICAL(&s_cdcMux);
-            queueAckAndLoadDiscLocked(false, PHASE_FRAMES_LOAD_BOOT, true, nowMs);
+            queueAckAndMaybeLoadDiscLocked(true, PHASE_FRAMES_LOAD_BOOT, true, nowMs);
             portEXIT_CRITICAL(&s_cdcMux);
         } else {
             portENTER_CRITICAL(&s_cdcMux);
-            queueAckAndLoadDiscLocked(true, PHASE_FRAMES_LOAD_BOOT, false, 0);
+            queueAckAndMaybeLoadDiscLocked(false, PHASE_FRAMES_LOAD_BOOT, false, 0);
             portEXIT_CRITICAL(&s_cdcMux);
             busLog_push(BusLogCat::CDC_RX, "RX %02X %02X %02X %02X (cmd 0x%02X)",
                         b0, b1, b2, b3, b2);
@@ -673,6 +703,7 @@ void cdc_init(int clockPin, int dataToRadioPin, int dataFromRadioPin,
     s_track              = 1;
     s_randomOn           = false;
     s_scanOn             = false;
+    s_scanOnSinceMs      = 0;
     s_playbackModeByte   = TX_MODE_NORMAL;
     s_playTimeMinutes    = 0;
     s_playTimeSeconds    = 0;
@@ -696,6 +727,19 @@ void cdc_init(int clockPin, int dataToRadioPin, int dataFromRadioPin,
 
 void cdc_loop() {
     dispatchReceivedCommands();
+
+#if CDC_SCAN_AUTO_OFF_MS > 0U
+    {
+        uint32_t checkMs = millis();
+        portENTER_CRITICAL(&s_cdcMux);
+        if (s_scanOn && (checkMs - s_scanOnSinceMs) >= CDC_SCAN_AUTO_OFF_MS) {
+            if (setPlayModeLocked(false, s_randomOn, checkMs)) {
+                s_forceImmediateTx = true;
+            }
+        }
+        portEXIT_CRITICAL(&s_cdcMux);
+    }
+#endif
 
     if (s_txPaused) {
         return;
@@ -750,17 +794,66 @@ void cdc_restartInit() {
 }
 
 void cdc_setRandom(bool on) {
+    uint32_t nowMs = millis();
     portENTER_CRITICAL(&s_cdcMux);
-    s_randomOn = on;
-    updatePlaybackModeByteLocked();
+    if (setPlayModeLocked(s_scanOn, on, nowMs)) {
+        s_forceImmediateTx = true;
+    }
     portEXIT_CRITICAL(&s_cdcMux);
 }
 
 void cdc_setScan(bool on) {
+    uint32_t nowMs = millis();
     portENTER_CRITICAL(&s_cdcMux);
-    s_scanOn = on;
-    updatePlaybackModeByteLocked();
+    if (setPlayModeLocked(on, s_randomOn, nowMs)) {
+        s_forceImmediateTx = true;
+    }
     portEXIT_CRITICAL(&s_cdcMux);
+}
+
+void cdc_setPlayMode(bool scanOn, bool randomOn) {
+    uint32_t nowMs = millis();
+    portENTER_CRITICAL(&s_cdcMux);
+    if (setPlayModeLocked(scanOn, randomOn, nowMs)) {
+        s_forceImmediateTx = true;
+    }
+    portEXIT_CRITICAL(&s_cdcMux);
+}
+
+bool cdc_toggleScan() {
+    uint32_t nowMs = millis();
+    portENTER_CRITICAL(&s_cdcMux);
+    bool next = !s_scanOn;
+    if (setPlayModeLocked(next, s_randomOn, nowMs)) {
+        s_forceImmediateTx = true;
+    }
+    portEXIT_CRITICAL(&s_cdcMux);
+    return next;
+}
+
+bool cdc_toggleRandom() {
+    uint32_t nowMs = millis();
+    portENTER_CRITICAL(&s_cdcMux);
+    bool next = !s_randomOn;
+    if (setPlayModeLocked(s_scanOn, next, nowMs)) {
+        s_forceImmediateTx = true;
+    }
+    portEXIT_CRITICAL(&s_cdcMux);
+    return next;
+}
+
+bool cdc_isScan() {
+    portENTER_CRITICAL(&s_cdcMux);
+    bool active = s_scanOn;
+    portEXIT_CRITICAL(&s_cdcMux);
+    return active;
+}
+
+bool cdc_isRandom() {
+    portENTER_CRITICAL(&s_cdcMux);
+    bool active = s_randomOn;
+    portEXIT_CRITICAL(&s_cdcMux);
+    return active;
 }
 
 void cdc_setPlayTime(uint8_t minutes, uint8_t seconds) {

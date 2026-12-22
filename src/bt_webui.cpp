@@ -415,6 +415,7 @@ static bool parseRowsPayload(const String& payload, CmdEntry* outEntries, size_t
         if (t1 < 0 || t2 < 0 || t3 < 0 || t4 < 0) {
             return false;
         }
+        int t5 = line.indexOf('\t', t4 + 1);
 
         uint8_t  cmdCode = 0;
         uint16_t hidCode = 0;
@@ -425,14 +426,20 @@ static bool parseRowsPayload(const String& payload, CmdEntry* outEntries, size_t
         }
 
         int actVal   = line.substring(t3 + 1, t4).toInt();
-        int paramVal = line.substring(t4 + 1).toInt();
-        if (actVal < 0 || actVal > (int)RadioAction::RANDOM_TOGGLE) return false;
+        int paramVal = line.substring(t4 + 1, (t5 >= 0) ? t5 : line.length()).toInt();
+        int xactVal  = (t5 >= 0) ? line.substring(t5 + 1).toInt() : 0;
+        if (actVal < 0 || actVal > (int)RADIO_ACTION_MAX) return false;
+        if (xactVal < 0 || xactVal > (int)RADIO_ACTION_MAX ||
+            !btnMap_isValidExtraAction((RadioAction)xactVal)) {
+            return false;
+        }
 
         CmdEntry entry = {};
         entry.cmdCode     = cmdCode;
         entry.hidCode     = hidCode;
         entry.radioAction = (RadioAction)actVal;
         entry.actionParam = (uint8_t)((paramVal >= 0 && paramVal <= 255) ? paramVal : 0);
+        entry.extraAction = (RadioAction)xactVal;
 
         String name = line.substring(t1 + 1, t2);
         name.trim();

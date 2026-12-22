@@ -23,6 +23,7 @@
 #define WEBUI_AP_DELAY_MS           10000U
 #define DISPLAY_TRACK_WAIT_BT       88
 #define MOMENTARY_FLASH_MS          250U
+#define CDC_SCAN_AUTO_OFF_MS        0U    // 0 = persistent toggle; e.g. 5000U = vwcdpic auto-off
 
 // FreeRTOS task stacks (bytes)
 #define CDC_TASK_STACK_SIZE         4096U

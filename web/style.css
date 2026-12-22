@@ -691,6 +691,12 @@ input:focus, select:focus, textarea:focus {
   max-width: 100%;
 }
 
+.disc-tile-label {
+  font-size: 0.74rem;
+  color: var(--muted);
+  min-width: 74px;
+}
+
 .warn-banner {
   padding: 9px 12px;
   margin-bottom: 12px;

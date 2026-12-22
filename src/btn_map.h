@@ -27,7 +27,11 @@ enum class RadioAction : uint8_t {
     DISC_MOMENTARY = 4, // Flash disc `actionParam` (1..6) briefly, then return to sticky disc
     SCAN_TOGGLE    = 5, // Toggle radio SCAN indicator
     RANDOM_TOGGLE  = 6, // Toggle radio MIX indicator
+    SCAN_ON        = 7, // Force radio SCAN indicator ON
+    PLAY_NORMAL    = 8, // Force normal PLAY (clear both SCAN and MIX)
 };
+
+static constexpr uint8_t RADIO_ACTION_MAX = (uint8_t)RadioAction::PLAY_NORMAL;
 
 struct CmdEntry {
     uint8_t     cmdCode;
@@ -35,6 +39,7 @@ struct CmdEntry {
     uint16_t    hidCode;
     RadioAction radioAction;
     uint8_t     actionParam; // Disc number 1..6 for DISC_STICKY / DISC_MOMENTARY
+    RadioAction extraAction; // Optional secondary radio action for CD 1..6 tiles
 };
 
 struct KeepaliveConfig {
@@ -56,6 +61,8 @@ bool btnMap_isDirty();
 bool btnMap_saveIfDirty(); // Caller MUST wrap with cdc_pause(true/false)
 
 // RX command lookup & auto-learning
+bool btnMap_isValidExtraAction(RadioAction action);
+bool btnMap_peekActions(uint8_t cmdCode, RadioAction& outPrimary, RadioAction& outExtra);
 bool btnMap_handleRxCommand(uint8_t cmdCode, CmdEntry& outEntry, bool& outNewlyLearned);
 LastRxInfo btnMap_getLastRx();
 

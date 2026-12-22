@@ -67,18 +67,59 @@ static uint8_t       g_lastSyncedDisc    = 0;
 static uint8_t       g_lastSyncedTrack   = 0;
 static bool          g_momentaryActive   = false;
 static uint32_t      g_momentaryReturnAt = 0;
-static bool          g_scanOn            = false;
-static bool          g_randomOn          = false;
 
-// Button debounce state
+// Button debounce state (exclusive to cdcTask inside onRadioCommand)
 static uint8_t       g_lastCmdCode       = 0xFF;
 static uint32_t      g_lastCmdTimeMs     = 0;
 static bool          g_hasLastCmd        = false;
+
+static bool isModeAction(RadioAction action) {
+    return action == RadioAction::SCAN_TOGGLE ||
+           action == RadioAction::RANDOM_TOGGLE ||
+           action == RadioAction::SCAN_ON ||
+           action == RadioAction::PLAY_NORMAL;
+}
+
+static void applyModeActionImmediate(RadioAction action) {
+    switch (action) {
+    case RadioAction::SCAN_TOGGLE:
+        cdc_toggleScan();
+        break;
+    case RadioAction::RANDOM_TOGGLE:
+        cdc_toggleRandom();
+        break;
+    case RadioAction::SCAN_ON:
+        cdc_setScan(true);
+        break;
+    case RadioAction::PLAY_NORMAL:
+        cdc_setPlayMode(false, false);
+        break;
+    default:
+        break;
+    }
+}
 
 // ============================================================================
 //  COMMAND CALLBACK (runs in cdcTask context, NOT ISR)
 // ============================================================================
 static void onRadioCommand(uint8_t cmdByte) {
+    uint32_t nowMs = millis();
+    if (g_hasLastCmd && cmdByte == g_lastCmdCode &&
+        (nowMs - g_lastCmdTimeMs) < BUTTON_DEBOUNCE_MS) {
+        return;
+    }
+    g_hasLastCmd    = true;
+    g_lastCmdCode   = cmdByte;
+    g_lastCmdTimeMs = nowMs;
+
+    // Apply SCAN/MIX mode flags synchronously before cdc_loop builds ACK frames
+    RadioAction primary = RadioAction::NONE;
+    RadioAction extra   = RadioAction::NONE;
+    if (btnMap_peekActions(cmdByte, primary, extra)) {
+        applyModeActionImmediate(primary);
+        applyModeActionImmediate(extra);
+    }
+
     if (g_cmdQueue != nullptr) {
         xQueueSend(g_cmdQueue, &cmdByte, 0);
     }
@@ -228,16 +269,51 @@ static void changeTrack(int delta) {
     g_lastSyncedTrack = targetTrack;
 }
 
-static void handleRadioCommand(uint8_t cmdCode) {
-    uint32_t nowMs = millis();
-    if (g_hasLastCmd && cmdCode == g_lastCmdCode &&
-        (nowMs - g_lastCmdTimeMs) < BUTTON_DEBOUNCE_MS) {
-        return;
+static void runDisplayAction(RadioAction action, uint8_t actionParam, bool hasExtra) {
+    switch (action) {
+    case RadioAction::TRACK_NEXT:
+        changeTrack(1);
+        break;
+    case RadioAction::TRACK_PREV:
+        changeTrack(-1);
+        break;
+    case RadioAction::DISC_STICKY: {
+        bool alreadyOnDisc = (!g_momentaryActive && g_displayedDisc == actionParam);
+        g_momentaryActive = false;
+        g_stickyDisc      = actionParam;
+        if (!(alreadyOnDisc && hasExtra)) {
+            selectDisc(g_stickyDisc);
+        }
+        break;
     }
-    g_hasLastCmd    = true;
-    g_lastCmdCode   = cmdCode;
-    g_lastCmdTimeMs = nowMs;
+    case RadioAction::DISC_MOMENTARY:
+        if (!btnMap_hasAnyStickyDisc()) {
+            bool alreadyOnDisc = (!g_momentaryActive && g_displayedDisc == actionParam);
+            g_momentaryActive = false;
+            g_stickyDisc      = actionParam;
+            if (!(alreadyOnDisc && hasExtra)) {
+                selectDisc(g_stickyDisc);
+            }
+        } else {
+            if (!btnMap_isDiscSticky(g_stickyDisc)) {
+                g_stickyDisc = btnMap_getDefaultStickyDisc();
+            }
+            selectDisc(actionParam);
+            g_momentaryActive   = true;
+            g_momentaryReturnAt = millis() + MOMENTARY_FLASH_MS;
+        }
+        break;
+    case RadioAction::SCAN_TOGGLE:
+    case RadioAction::RANDOM_TOGGLE:
+    case RadioAction::SCAN_ON:
+    case RadioAction::PLAY_NORMAL:
+    case RadioAction::NONE:
+    default:
+        break;
+    }
+}
 
+static void handleRadioCommand(uint8_t cmdCode) {
     CmdEntry entry = {};
     bool newlyLearned = false;
     bool matched = btnMap_handleRxCommand(cmdCode, entry, newlyLearned);
@@ -255,46 +331,15 @@ static void handleRadioCommand(uint8_t cmdCode) {
     }
     busLog_push(BusLogCat::SYS, "Action %s (HID 0x%04X)", entry.name, entry.hidCode);
 
-    // 1) Update local radio display state based on configured action
-    switch (entry.radioAction) {
-    case RadioAction::TRACK_NEXT:
-        changeTrack(1);
-        break;
-    case RadioAction::TRACK_PREV:
-        changeTrack(-1);
-        break;
-    case RadioAction::DISC_STICKY:
-        g_momentaryActive = false;
-        g_stickyDisc      = entry.actionParam;
-        selectDisc(g_stickyDisc);
-        break;
-    case RadioAction::DISC_MOMENTARY:
-        if (!btnMap_hasAnyStickyDisc()) {
-            g_momentaryActive = false;
-            g_stickyDisc      = entry.actionParam;
-            selectDisc(g_stickyDisc);
-        } else {
-            if (!btnMap_isDiscSticky(g_stickyDisc)) {
-                g_stickyDisc = btnMap_getDefaultStickyDisc();
-            }
-            selectDisc(entry.actionParam);
-            g_momentaryActive   = true;
-            g_momentaryReturnAt = millis() + MOMENTARY_FLASH_MS;
-        }
-        break;
-    case RadioAction::SCAN_TOGGLE:
-        g_scanOn = !g_scanOn;
-        cdc_setScan(g_scanOn);
-        busLog_push(BusLogCat::SYS, "Radio mode: SCAN %s", g_scanOn ? "ON" : "OFF");
-        break;
-    case RadioAction::RANDOM_TOGGLE:
-        g_randomOn = !g_randomOn;
-        cdc_setRandom(g_randomOn);
-        busLog_push(BusLogCat::SYS, "Radio mode: MIX %s", g_randomOn ? "ON" : "OFF");
-        break;
-    case RadioAction::NONE:
-    default:
-        break;
+    // 1) Update local radio disc/track display (SCAN/MIX already applied in onRadioCommand)
+    runDisplayAction(entry.radioAction, entry.actionParam,
+                     entry.extraAction != RadioAction::NONE);
+    runDisplayAction(entry.extraAction, 0, false);
+
+    if (isModeAction(entry.radioAction) || isModeAction(entry.extraAction)) {
+        busLog_push(BusLogCat::SYS, "Radio mode: SCAN %s, MIX %s",
+                    cdc_isScan() ? "ON" : "OFF",
+                    cdc_isRandom() ? "ON" : "OFF");
     }
 
     // 2) Dispatch configured BLE HID key/media usage to phone (0x0000 = none)

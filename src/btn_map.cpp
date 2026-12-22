@@ -17,7 +17,7 @@ static constexpr const char* NVS_LEGACY_NS_1 = "btncfg";
 static constexpr const char* NVS_LEGACY_NS_2 = "btncfg2";
 
 static constexpr uint32_t CFG_MAGIC          = 0x43444334UL; // "CDC4"
-static constexpr uint16_t CFG_VERSION        = 4;
+static constexpr uint16_t CFG_VERSION        = 5;
 
 static constexpr uint32_t KEEPALIVE_MIN_MS   = 1000U;
 static constexpr uint32_t KEEPALIVE_MAX_MS   = 60000U;
@@ -35,17 +35,39 @@ struct PersistedConfig {
     CmdEntry        entries[CMD_MAP_MAX_ENTRIES];
 };
 
+struct CmdEntryV4 {
+    uint8_t     cmdCode;
+    char        name[CMD_NAME_MAX_LEN];
+    uint16_t    hidCode;
+    RadioAction radioAction;
+    uint8_t     actionParam;
+};
+
+struct PersistedConfigV4 {
+    uint32_t        magic;
+    uint16_t        version;
+    uint8_t         reserved;
+    uint8_t         entryCount;
+    KeepaliveConfig keepalive;
+    char            bleName[BLE_NAME_BUF_LEN];
+    char            wifiSsid[WIFI_SSID_BUF_LEN];
+    CmdEntryV4      entries[CMD_MAP_MAX_ENTRIES];
+};
+
+static_assert(sizeof(PersistedConfig) != sizeof(PersistedConfigV4),
+              "NVS layout v4/v5 must differ");
+
 // Pre-seeded 6 disc buttons matching classic setup:
 //   - Discs 1..3 Sticky (stays on selected disc)
 //   - Discs 4..6 Momentary (250 ms flash, then returns to active sticky disc)
 // All other radio buttons (Next, Prev, Scan, Mix, etc.) auto-learn on press.
 static const CmdEntry DEFAULT_DISC_ENTRIES[] = {
-    { 0x0C, "DISC_1", 0xF001, RadioAction::DISC_STICKY,    1 },
-    { 0x8C, "DISC_2", 0xF002, RadioAction::DISC_STICKY,    2 },
-    { 0x4C, "DISC_3", 0xF003, RadioAction::DISC_STICKY,    3 },
-    { 0xCC, "DISC_4", 0xF004, RadioAction::DISC_MOMENTARY, 4 },
-    { 0x2C, "DISC_5", 0xF005, RadioAction::DISC_MOMENTARY, 5 },
-    { 0xAC, "DISC_6", 0xF006, RadioAction::DISC_MOMENTARY, 6 },
+    { 0x0C, "DISC_1", 0xF001, RadioAction::DISC_STICKY,    1, RadioAction::NONE },
+    { 0x8C, "DISC_2", 0xF002, RadioAction::DISC_STICKY,    2, RadioAction::NONE },
+    { 0x4C, "DISC_3", 0xF003, RadioAction::DISC_STICKY,    3, RadioAction::NONE },
+    { 0xCC, "DISC_4", 0xF004, RadioAction::DISC_MOMENTARY, 4, RadioAction::NONE },
+    { 0x2C, "DISC_5", 0xF005, RadioAction::DISC_MOMENTARY, 5, RadioAction::NONE },
+    { 0xAC, "DISC_6", 0xF006, RadioAction::DISC_MOMENTARY, 6, RadioAction::NONE },
 };
 static constexpr size_t DEFAULT_DISC_COUNT =
     sizeof(DEFAULT_DISC_ENTRIES) / sizeof(DEFAULT_DISC_ENTRIES[0]);
@@ -60,6 +82,21 @@ static volatile bool   s_dirty  = false;
 // ============================================================================
 //  INTERNAL HELPERS
 // ============================================================================
+
+bool btnMap_isValidExtraAction(RadioAction action) {
+    switch (action) {
+    case RadioAction::NONE:
+    case RadioAction::TRACK_NEXT:
+    case RadioAction::TRACK_PREV:
+    case RadioAction::SCAN_TOGGLE:
+    case RadioAction::RANDOM_TOGGLE:
+    case RadioAction::SCAN_ON:
+    case RadioAction::PLAY_NORMAL:
+        return true;
+    default:
+        return false;
+    }
+}
 
 static void sanitizeEntry(CmdEntry& entry) {
     // Ensure null-terminated safe name (strip control characters)
@@ -78,7 +115,7 @@ static void sanitizeEntry(CmdEntry& entry) {
         entry.hidCode = 0x0000;
     }
 
-    if ((uint8_t)entry.radioAction > (uint8_t)RadioAction::RANDOM_TOGGLE) {
+    if ((uint8_t)entry.radioAction > RADIO_ACTION_MAX) {
         entry.radioAction = RadioAction::NONE;
     }
 
@@ -87,8 +124,12 @@ static void sanitizeEntry(CmdEntry& entry) {
         if (entry.actionParam < 1 || entry.actionParam > 6) {
             entry.actionParam = 1;
         }
+        if (!btnMap_isValidExtraAction(entry.extraAction)) {
+            entry.extraAction = RadioAction::NONE;
+        }
     } else {
         entry.actionParam = 0;
+        entry.extraAction = RadioAction::NONE;
     }
 }
 
@@ -208,7 +249,8 @@ void btnMap_init() {
     if (!s_mapMutex) s_mapMutex = xSemaphoreCreateMutex();
     if (!s_nvsMutex) s_nvsMutex = xSemaphoreCreateMutex();
 
-    bool loadedFromNvs = false;
+    bool loadedFromNvs  = false;
+    bool migratedFromV4 = false;
     PersistedConfig loaded = {};
 
     if (s_nvsMutex) xSemaphoreTake(s_nvsMutex, portMAX_DELAY);
@@ -222,6 +264,32 @@ void btnMap_init() {
                 loaded.version == CFG_VERSION &&
                 loaded.entryCount <= CMD_MAP_MAX_ENTRIES) {
                 loadedFromNvs = true;
+            }
+        } else if (len == sizeof(PersistedConfigV4)) {
+            static PersistedConfigV4 legacy;
+            memset(&legacy, 0, sizeof(legacy));
+            size_t readLen = pref.getBytes(NVS_KEY_BLOB, &legacy, sizeof(PersistedConfigV4));
+            if (readLen == sizeof(PersistedConfigV4) &&
+                legacy.magic == CFG_MAGIC &&
+                legacy.version == 4 &&
+                legacy.entryCount <= CMD_MAP_MAX_ENTRIES) {
+                loaded.magic      = CFG_MAGIC;
+                loaded.version    = CFG_VERSION;
+                loaded.reserved   = 0;
+                loaded.entryCount = legacy.entryCount;
+                loaded.keepalive  = legacy.keepalive;
+                memcpy(loaded.bleName,  legacy.bleName,  sizeof(loaded.bleName));
+                memcpy(loaded.wifiSsid, legacy.wifiSsid, sizeof(loaded.wifiSsid));
+                for (size_t i = 0; i < legacy.entryCount; i++) {
+                    loaded.entries[i].cmdCode     = legacy.entries[i].cmdCode;
+                    memcpy(loaded.entries[i].name, legacy.entries[i].name, CMD_NAME_MAX_LEN);
+                    loaded.entries[i].hidCode     = legacy.entries[i].hidCode;
+                    loaded.entries[i].radioAction = legacy.entries[i].radioAction;
+                    loaded.entries[i].actionParam = legacy.entries[i].actionParam;
+                    loaded.entries[i].extraAction = RadioAction::NONE;
+                }
+                loadedFromNvs  = true;
+                migratedFromV4 = true;
             }
         }
         pref.end();
@@ -242,7 +310,7 @@ void btnMap_init() {
         for (size_t i = 0; i < s_cfg.entryCount; i++) {
             sanitizeEntry(s_cfg.entries[i]);
         }
-        s_dirty = enforceAtLeastOneStickyDiscLocked();
+        s_dirty = enforceAtLeastOneStickyDiscLocked() || migratedFromV4;
     } else {
         populateDefaultConfigLocked();
         s_dirty = true;
@@ -250,6 +318,9 @@ void btnMap_init() {
     memset(&s_lastRx, 0, sizeof(s_lastRx));
     if (s_mapMutex) xSemaphoreGive(s_mapMutex);
 
+    if (migratedFromV4) {
+        Serial.println("[BTNM] Migrated NVS config v4 -> v5");
+    }
     Serial.printf("[BTNM] Loaded %u button mappings (%s)\n",
                   (unsigned)s_cfg.entryCount,
                   loadedFromNvs ? "NVS" : "default CD 1-6 + auto-learn");
@@ -310,6 +381,7 @@ bool btnMap_handleRxCommand(uint8_t cmdCode, CmdEntry& outEntry, bool& outNewlyL
         learned.hidCode     = 0x0000;
         learned.radioAction = RadioAction::NONE;
         learned.actionParam = 0;
+        learned.extraAction = RadioAction::NONE;
         snprintf(learned.name, sizeof(learned.name), "CMD_0x%02X", cmdCode);
 
         s_cfg.entries[s_cfg.entryCount++] = learned;
@@ -333,6 +405,21 @@ bool btnMap_handleRxCommand(uint8_t cmdCode, CmdEntry& outEntry, bool& outNewlyL
 
     if (s_mapMutex) xSemaphoreGive(s_mapMutex);
     return matched;
+}
+
+bool btnMap_peekActions(uint8_t cmdCode, RadioAction& outPrimary, RadioAction& outExtra) {
+    outPrimary = RadioAction::NONE;
+    outExtra   = RadioAction::NONE;
+    bool found = false;
+    if (s_mapMutex) xSemaphoreTake(s_mapMutex, portMAX_DELAY);
+    int idx = findEntryIndexLocked(cmdCode);
+    if (idx >= 0) {
+        outPrimary = s_cfg.entries[idx].radioAction;
+        outExtra   = s_cfg.entries[idx].extraAction;
+        found      = true;
+    }
+    if (s_mapMutex) xSemaphoreGive(s_mapMutex);
+    return found;
 }
 
 LastRxInfo btnMap_getLastRx() {
@@ -567,6 +654,8 @@ String btnMap_entriesJson() {
         json += String((unsigned)snapshot[i].radioAction);
         json += ",\"param\":";
         json += String((unsigned)snapshot[i].actionParam);
+        json += ",\"xact\":";
+        json += String((unsigned)snapshot[i].extraAction);
         json += "}";
     }
     json += "]";
