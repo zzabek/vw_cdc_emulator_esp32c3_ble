@@ -1,8 +1,8 @@
 # VW RCD300 CD Changer Emulator + BLE HID Controller (ESP32-C3)
 
-An ESP32-C3 (`lolin_c3_mini`) firmware that emulates a factory Volkswagen 6-disc CD changer on the VW Quadlock CDC bus and translates radio button presses into **Bluetooth Low Energy (BLE) HID** media and keyboard (`F1`–`F24`) commands for Android/iOS smartphones.
+An ESP32-C3 (`lolin_c3_mini`) firmware that emulates a factory Volkswagen 6-disc CD changer on the VW Quadlock CDC bus, translating radio button presses into **Bluetooth Low Energy (BLE) HID** media and keyboard (`F1`–`F24`) commands for Android/iOS smartphones.
 
-Because it acts as a standard Bluetooth HID peripheral (not an A2DP sink), it pairs seamlessly alongside an external Bluetooth audio receiver (such as a dedicated A2DP module wired into the CDC audio inputs), letting your factory VW head unit control playback, navigation, or **Key Mapper** actions directly from the radio's front-panel buttons.
+Since the emulator acts as a standard Bluetooth HID peripheral (not an A2DP sink), it pairs seamlessly alongside an external Bluetooth audio receiver (such as a dedicated A2DP module wired into the CDC audio inputs), letting your factory VW head unit control playback, navigation, or **Key Mapper** actions directly from the radio's front-panel buttons.
 
 ---
 
@@ -56,7 +56,7 @@ The CD changer port on VW **RCD300** head units uses **Multi-pin Connector 4 (12
 | **2** | AUX audio input, ground (-) | *Unused for CDC* |
 | **3** | **CD changer audio ground (-)** | Audio GND from external Bluetooth A2DP receiver |
 | **4** | **CD changer voltage supply (+12V)** | Main +12V supply (max 1.5 A) → step-down / power stage |
-| **5** | Not assigned | *Do not connect* |
+| **5** | Not yet assigned | *Do not connect* |
 | **6** | **CD changer bus `DATA OUT`** | Radio (5V) → **5V ↔ 3.3V level shifter** → ESP32-C3 **`GPIO 10`** (`CDC_DATA_OUT_PIN`) |
 | **7** | AUX audio input, right (+) | *Unused for CDC* |
 | **8** | **CD changer left audio (+)** | Left audio channel from external Bluetooth A2DP receiver |
@@ -116,7 +116,7 @@ This project targets **Arduino-ESP32 Core 3.x** via **[pioarduino](https://githu
 
 ### Option 1: VS Code + PlatformIO IDE
 1. Install [Visual Studio Code](https://code.visualstudio.com/) and the **PlatformIO IDE** extension.
-2. Open the project folder in VS Code.
+2. Open the project folder in Visual Studio Code.
 3. Wait for PlatformIO to download the `pioarduino` ESP32 platform and libraries (`AsyncTCP`, `ESPAsyncWebServer`, `NimBLE-Arduino`).
 4. Connect the **LOLIN C3 Mini** via USB-C and click **PlatformIO: Upload** (or **Build** to generate `.pio/build/lolin_c3_mini/firmware.bin`).
 
