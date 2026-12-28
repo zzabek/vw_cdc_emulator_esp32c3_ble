@@ -16,9 +16,10 @@
 //      NOT from an interrupt service routine (ISR).
 //
 //  Flash / NVS safety:
-//    - Because ESP32-C3 disables flash cache during NVS/OTA writes, callers
-//      MUST pause the RX GPIO interrupt with cdc_pause(true) before writing
-//      to flash/NVS and resume it afterwards with cdc_pause(false).
+//    - The RX GPIO ISR is registered with ESP_INTR_FLAG_IRAM so incoming radio
+//      edges remain serviced during background flash cache pauses (e.g. NimBLE
+//      NVS saves). Callers should still wrap explicit NVS/OTA/PHY flash writes
+//      with cdc_pause(true/false) to pause TX frames and RX interrupts cleanly.
 // ============================================================================
 
 /**

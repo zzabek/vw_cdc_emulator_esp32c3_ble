@@ -2,7 +2,7 @@
 //  main.cpp — FreeRTOS Task Orchestration & Radio <-> BLE HID Dispatch
 //
 //  Tasks:
-//    - cdcTask   (prio 12): Runs vw_cdc 62.5 kHz TX bit-bang and RX decoding.
+//    - cdcTask   (prio 19): Runs vw_cdc 62.5 kHz TX bit-bang and RX decoding.
 //    - webuiTask (prio 2): Sends configurable BLE keepalive packets, starts
 //                          SoftAP + Web UI if BLE never connected after boot
 //                          timeout, and drives btWebUI_loop().
@@ -13,8 +13,11 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <driver/gpio.h>
+#include <esp_intr_alloc.h>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
+#include <soc/gpio_reg.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -46,7 +49,10 @@ static void confirmOtaAppValidIfPending() {
     esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
     if (esp_ota_get_state_partition(running, &otaState) == ESP_OK &&
         otaState == ESP_OTA_IMG_PENDING_VERIFY) {
-        if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+        cdc_pause(true);
+        esp_err_t markErr = esp_ota_mark_app_valid_cancel_rollback();
+        cdc_pause(false);
+        if (markErr == ESP_OK) {
             Serial.println("[OTA] Firmware confirmed valid (bootloader rollback cancelled)");
         } else {
             Serial.println("[OTA] WARNING: Failed to mark OTA partition valid");
@@ -130,9 +136,7 @@ static void onRadioCommand(uint8_t cmdByte) {
 // ============================================================================
 static void cdcTask(void* parameter) {
     (void)parameter;
-    Serial.println("[TASK-CDC] Starting...");
-    cdc_init(CDC_CLK_PIN, CDC_DATA_IN_PIN, CDC_DATA_OUT_PIN, onRadioCommand);
-    Serial.println("[TASK-CDC] Initialized - streaming CDC frames");
+    Serial.println("[TASK-CDC] Streaming CDC frames");
 
     for (;;) {
         cdc_loop();
@@ -189,13 +193,17 @@ static void webuiTask(void* parameter) {
             Serial.println("[TASK-WEBUI] >>> Starting WiFi AP (Configuration Mode)...");
             vTaskDelay(pdMS_TO_TICKS(1000));
 
+            cdc_pause(true);
             WiFi.mode(WIFI_AP);
             WiFi.setTxPower(WIFI_POWER_19_5dBm);
+            cdc_pause(false);
             vTaskDelay(pdMS_TO_TICKS(1000));
             char wifiSsid[33] = {};
             btnMap_getDeviceNames(nullptr, 0, wifiSsid, sizeof(wifiSsid));
             const char* apSsid = wifiSsid[0] ? wifiSsid : DEVICE_WIFI_SSID;
+            cdc_pause(true);
             bool apResult = WiFi.softAP(apSsid, NULL, 6, 0, 4);
+            cdc_pause(false);
 
             if (apResult) {
                 vTaskDelay(pdMS_TO_TICKS(200));
@@ -368,11 +376,19 @@ static const char* resetReasonName(esp_reset_reason_t reason) {
 //  SETUP & LOOP
 // ============================================================================
 void setup() {
-    // Clamp TX bus lines LOW immediately before any init delay
-    pinMode(CDC_CLK_PIN, OUTPUT);
-    pinMode(CDC_DATA_IN_PIN, OUTPUT);
-    digitalWrite(CDC_CLK_PIN, LOW);
-    digitalWrite(CDC_DATA_IN_PIN, LOW);
+    // Glitch-free TX clamp LOW before any init delay (clear latch before enabling output)
+    const uint32_t txMask = (1UL << CDC_CLK_PIN) | (1UL << CDC_DATA_IN_PIN);
+    REG_WRITE(GPIO_OUT_W1TC_REG, txMask);
+    gpio_config_t txPinsCfg = {};
+    txPinsCfg.pin_bit_mask = (1ULL << CDC_CLK_PIN) | (1ULL << CDC_DATA_IN_PIN);
+    txPinsCfg.mode         = GPIO_MODE_OUTPUT;
+    txPinsCfg.pull_up_en   = GPIO_PULLUP_DISABLE;
+    txPinsCfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    txPinsCfg.intr_type    = GPIO_INTR_DISABLE;
+    gpio_config(&txPinsCfg);
+    REG_WRITE(GPIO_OUT_W1TC_REG, txMask);
+
+    gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
 
 #if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE && defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
     Serial.setTxTimeoutMs(0);
@@ -398,13 +414,20 @@ void setup() {
 
     g_cmdQueue = xQueueCreate(10, sizeof(uint8_t));
 
-    // Order matters: start CDC task (prio 12) before ble_hid_init() blocks setup
-    Serial.println("[SETUP] Creating CDC task...");
-    xTaskCreate(cdcTask, "CDC", CDC_TASK_STACK_SIZE, NULL, 12, NULL);
+    // Arm IRAM RX ISR first, finish BLE PHY/NVS init while CLK is held cleanly LOW,
+    // then start streaming CDC frames at high priority (CDC_TASK_PRIORITY).
+    cdc_init(CDC_CLK_PIN, CDC_DATA_IN_PIN, CDC_DATA_OUT_PIN, onRadioCommand);
+    uint8_t initTrack = currentDisplayTrack();
+    cdc_setDiscTrack(g_displayedDisc, initTrack);
+    g_lastSyncedDisc  = g_displayedDisc;
+    g_lastSyncedTrack = initTrack;
 
     Serial.println("[SETUP] Initializing BLE HID...");
     ble_hid_init();
     Serial.println("[SETUP] BLE HID ready");
+
+    Serial.println("[SETUP] Creating CDC task...");
+    xTaskCreate(cdcTask, "CDC", CDC_TASK_STACK_SIZE, NULL, CDC_TASK_PRIORITY, NULL);
 
     Serial.println("[SETUP] Creating WebUI task...");
     xTaskCreate(webuiTask, "WebUI", WEBUI_TASK_STACK_SIZE, NULL, 2, NULL);

@@ -25,7 +25,8 @@
 #define MOMENTARY_FLASH_MS          250U
 #define CDC_SCAN_AUTO_OFF_MS        0U    // 0 = persistent toggle; e.g. 5000U = vwcdpic auto-off
 
-// FreeRTOS task stacks (bytes)
+// FreeRTOS task stacks (bytes) & priorities
+#define CDC_TASK_PRIORITY           19U
 #define CDC_TASK_STACK_SIZE         4096U
 #define WEBUI_TASK_STACK_SIZE       8192U
 
